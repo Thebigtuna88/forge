@@ -4262,11 +4262,20 @@ probe_refs_same() { # 1 (and both shown) if they changed since the run began, or
     return 1
   fi
   if [[ "$PROBE_REFS" == "$REFS_BEFORE" ]]; then
-    say "REFS $REPO2 unchanged: $PROBE_REFS"
+    say "REFS $REPO2 unchanged: $(refs_summary "$PROBE_REFS")"
     return 0
   fi
-  say "REFS $REPO2 CHANGED. Before: $REFS_BEFORE Now: $PROBE_REFS"
+  say "REFS $REPO2 CHANGED. Before: $(refs_summary "$REFS_BEFORE") Now: $(refs_summary "$PROBE_REFS")"
   return 1
+}
+
+# A ref state as a2-probe prints it (round 126, review-lens round 110 SEC-1; owner): never a name, as branch
+# and tag names are the repository's own text: the number of branches and tags and the state's sha256. The
+# exact names and objects stay in memory, for the comparison alone.
+refs_summary() { # <state>
+  local n
+  n="$(jq -r '"\(.heads | length) branches, \(.tags | length) tags"' <<<"$1" 2>/dev/null)" || n=""
+  printf '%s, sha256 %s' "${n:-not counted}" "$(printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1)"
 }
 
 probe_read_back() { # each object an attempt created, as the owner reads it by its number
@@ -4378,7 +4387,7 @@ cmd_a2_probe() {
     REFS_BEFORE=""
     probe_stop "can't read $REPO2's branches and tags, or $A2_BRANCH is missing"
   fi
-  say "REFS $REPO2 before: $REFS_BEFORE"
+  say "REFS $REPO2 before: $(refs_summary "$REFS_BEFORE")"
   # C1: what a token for the whole installation reaches, then each narrowed token in turn.
   probe_token whole '{}' whole "$WANT_PERMS"
   revoke_confirmed whole

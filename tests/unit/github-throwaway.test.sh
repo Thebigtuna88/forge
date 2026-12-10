@@ -4442,7 +4442,9 @@ test_a2_probe_stops_when_the_second_throwaways_branches_change() {
   out="$(run_probe)" || rc=$?
   assert_exit 1 "$rc" "a branch appeared after refused attempts"
   assert_contains "$out" "PROBE STOP: $REPO2's branches or tags changed"
-  assert_contains "$out" "refs/heads/frg26-probe-r1"
+  # Round 126: the change shown by its counts and fingerprints, never the new branch's name.
+  assert_contains "$out" "Now: 3 branches, 0 tags, sha256 "
+  assert_not_contains "$out" "frg26-probe-r1" "a branch's name shown"
   assert_not_contains "$(cat "$T_TMP/calls")" "issues/1/comments" "a public attempt after a change"
 }
 
@@ -4580,6 +4582,46 @@ test_a2_probe_reads_its_refs_through_the_bounded_lists() {
   assert_contains "$out" "PROBE STOP: $REPO2's branches or tags changed or could not be read"
   assert_not_contains "$out" "REFS $REPO2 unchanged" "unreadable after the attempts"
   unset -f T
+  end_stand_in_run
+}
+
+# Round 126 (review-lens round 110, SEC-1; owner): branch and tag names are the repository's own text, so
+# a2-probe never prints one: each REFS line gives the number of branches and tags and the state's sha256,
+# while the exact names and objects stay in memory for the comparison. A branch named like a token and a tag
+# named like a password, through the start, an unchanged end, a change and an unreadable end.
+test_a2_probe_never_prints_a_ref_name() {
+  local a b tok out rc case name fp='sha256 [0-9a-f]{64}'
+  a="$(printf 'a%.0s' $(seq 1 40))" b="$(printf 'b%.0s' $(seq 1 40))"
+  tok="$(printf 'gh%s_' p)$(printf 'Z%.0s' $(seq 1 36))" # built here, so no token-shaped text sits in the file
+  for case in unchanged changed unreadable; do
+    name="$case at the end"
+    probe_stubs
+    printf 'refs/heads/frg26-a2 %s\nrefs/heads/%s %s\nrefs/tags/password123 %s tag %s\n' "$a" "$tok" "$a" "$b" "$a" >"$T_TMP/refs"
+    [[ "$case" != changed ]] || : >"$T_TMP/refs-change"
+    if [[ "$case" == unreadable ]]; then
+      eval "probe_$(declare -f app_gh)"
+      # shellcheck disable=SC2317 # called by the probe
+      app_gh() { [[ "$*" != *"repos/$REPO2/git/refs"* ]] || echo 1 >"$T_TMP/heads-1.rc"; probe_app_gh "$@"; }
+    fi
+    rc=0
+    out="$(run_probe)" || rc=$?
+    assert_not_contains "$out" "$tok" "$name: the token-shaped branch name shown"
+    assert_not_contains "$out" "password123" "$name: the tag's name shown"
+    assert_not_contains "$out" "refs/tags/" "$name: a tag's ref shown"
+    grep -Eq "^REFS $REPO2 before: 2 branches, 1 tags, $fp\$" <<<"$out" || _t_fail "$name: the start's line: $(grep '^REFS' <<<"$out" | head -n 1)"
+    case "$case" in
+      unchanged)
+        assert_exit 0 "$rc" "$name"
+        grep -Eq "^REFS $REPO2 unchanged: 2 branches, 1 tags, $fp\$" <<<"$out" || _t_fail "$name: the end's line" ;;
+      changed)
+        assert_exit 1 "$rc" "$name"
+        grep -Eq "^REFS $REPO2 CHANGED\. Before: 2 branches, 1 tags, $fp Now: 3 branches, 1 tags, $fp\$" <<<"$out" ||
+          _t_fail "$name: the change's line: $(grep 'CHANGED' <<<"$out" | head -n 1)" ;;
+      unreadable)
+        assert_exit 1 "$rc" "$name"
+        assert_contains "$out" "REFS $REPO2 not readable" "$name" ;;
+    esac
+  done
   end_stand_in_run
 }
 
