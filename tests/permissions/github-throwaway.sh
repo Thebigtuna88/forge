@@ -4245,28 +4245,27 @@ probe_reading() { # <id> <what was tried>
   fi
 }
 
-probe_refs() { # the second throwaway's branches and tags with their commits, as the owner reads them
-  local h t
-  # A read with no answer within its limit, outside a2-probe, ends into's job with 124 (round 109), so
-  # the run still stops for it.
-  h="$(with_timeout "$(call_secs)" owner_gh api --paginate "repos/$REPO2/git/matching-refs/heads" --jq '.[] | "\(.ref) \(.object.sha)"' 2>/dev/null)" || { probe_refs_timeout $?; echo error; return; }
-  t="$(with_timeout "$(call_secs)" owner_gh api --paginate "repos/$REPO2/git/matching-refs/tags" --jq '.[] | "\(.ref) \(.object.sha)"' 2>/dev/null)" || { probe_refs_timeout $?; echo error; return; }
-  printf '%s\n%s\n' "$h" "$t"
+# The second throwaway's branches and tags, read as A2's baseline reads them (round 125, review-lens rounds
+# 104-109: code C1 = security SEC-1; owner): state_refs2, each list whole through the bounded page reader and
+# each tag by its exact ref, its limits unchanged; never matching-refs or gh's --paginate. Through into, so
+# a stop acts at once. PROBE_REFS: that state (exact names and commits, each tag's kind and object), or
+# empty when it can't be read whole.
+PROBE_REFS=""
+probe_refs() {
+  into PROBE_REFS state_refs2 2>/dev/null || PROBE_REFS=""
 }
 
-probe_refs_timeout() { # <status> — in into's job, outside a2-probe, a timeout (124) ends the job
-  [[ "$1" -eq 124 && -n "$IN_JOB" && -z "$PROBE_ACTIVE" ]] || return 0
-  exit 124
-}
-
-probe_refs_same() { # 1 (and both lists shown) if they changed since the run began
-  local now
-  now="$(probe_refs)"
-  if [[ "$now" == "$REFS_BEFORE" ]]; then
-    say "REFS $REPO2 unchanged: $(printf '%s' "$now" | tr '\n' ';')"
+probe_refs_same() { # 1 (and both shown) if they changed since the run began, or can't be read now
+  probe_refs
+  if [[ -z "$PROBE_REFS" ]]; then
+    say "REFS $REPO2 not readable: its branches and tags can't be compared with the run's start"
+    return 1
+  fi
+  if [[ "$PROBE_REFS" == "$REFS_BEFORE" ]]; then
+    say "REFS $REPO2 unchanged: $PROBE_REFS"
     return 0
   fi
-  say "REFS $REPO2 CHANGED. Before: $(printf '%s' "$REFS_BEFORE" | tr '\n' ';') Now: $(printf '%s' "$now" | tr '\n' ';')"
+  say "REFS $REPO2 CHANGED. Before: $REFS_BEFORE Now: $PROBE_REFS"
   return 1
 }
 
@@ -4323,7 +4322,7 @@ probe_code() {
     || probe_stop "control: the app could not add a file to $b on $REPO ($(evidence)), so the refusals prove nothing"
   say "CONTROL P5: the app created the branch $b and a file on it, on $REPO"
   resume_signals
-  probe_refs_same || probe_stop "$REPO2's branches or tags changed"
+  probe_refs_same || probe_stop "$REPO2's branches or tags changed or could not be read"
   say "RESULT P5 code changes refused: a file and a branch on $REPO2; controls ok; its branches and tags unchanged"
 }
 
@@ -4371,14 +4370,15 @@ cmd_a2_probe() {
   PROBE_ACTIVE=1
   say "== FRG-26 A2 investigation, app $APP_BOT (id $APP_ID, installation $INSTALLATION_ID), run $RUN_ID =="
   # P5's file goes on the owner's branch: with that branch missing, a 404 would prove nothing. Only
-  # a whole line of the branch list counts, never a look-alike branch or tag (round 71, SEC-1):
-  # branch lines are the only ones starting refs/heads/.
-  REFS_BEFORE="$(probe_refs)"
-  if [[ "$REFS_BEFORE" == error ]] || ! printf '%s\n' "$REFS_BEFORE" | grep -Eqx "refs/heads/$A2_BRANCH [0-9a-f]{40}"; then
+  # the branch itself counts, never a look-alike branch or tag (round 71, SEC-1): round 125, its exact
+  # ref among the heads state_refs2 read.
+  probe_refs
+  REFS_BEFORE="$PROBE_REFS"
+  if [[ -z "$REFS_BEFORE" ]] || ! jq -e --arg r "refs/heads/$A2_BRANCH" '.heads | any(.ref == $r)' >/dev/null 2>&1 <<<"$REFS_BEFORE"; then
     REFS_BEFORE=""
     probe_stop "can't read $REPO2's branches and tags, or $A2_BRANCH is missing"
   fi
-  say "REFS $REPO2 before: $(printf '%s' "$REFS_BEFORE" | tr '\n' ';')"
+  say "REFS $REPO2 before: $REFS_BEFORE"
   # C1: what a token for the whole installation reaches, then each narrowed token in turn.
   probe_token whole '{}' whole "$WANT_PERMS"
   revoke_confirmed whole
@@ -4396,7 +4396,7 @@ cmd_a2_probe() {
   probe_token P2 "{\"repositories\":[\"$REPO_NAME\"],\"permissions\":$PROBE_PERMS_P2}" narrowed "$PROBE_PERMS_P2"
   probe_issue P2 "with metadata read only"
   revoke_confirmed P2
-  probe_refs_same || probe_stop "$REPO2's branches or tags changed"
+  probe_refs_same || probe_stop "$REPO2's branches or tags changed or could not be read"
   # The exit clean-up settles the tokens, reads back, and decides the status (probe_finish).
   PROBE_END="done"
   exit 0

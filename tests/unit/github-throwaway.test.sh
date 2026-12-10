@@ -4178,7 +4178,8 @@ test_e2_and_e3_record_what_issued_tokens_do() {
 # $T_TMP/revoked-still-works), and $T_TMP/reach-tok<n> replaces what that token reaches. Other
 # answers come from $T_TMP/answers: pattern|status|text, text read with printf %b, first match wins.
 # The second throwaway's branches and tags live in $T_TMP/refs; $T_TMP/refs-change makes the app's
-# branch attempt there add one.
+# branch attempt there add one. Round 125: they are served as the branches and tags lists and each tag's
+# exact ref (probe_list_page, probe_tag_ref); $T_TMP/step moves $T_TMP/clock on each owner read.
 probe_stubs() {
   load
   APP_ID=123456
@@ -4192,6 +4193,7 @@ probe_stubs() {
   mkdir -m 700 "$WORK"
   # A test may set up several runs: no stand-in state carries over from the one before.
   rm -f "$T_TMP/revoked" "$T_TMP/revoked-still-works" "$T_TMP/refs-change" "$T_TMP"/delete-fails-* "$T_TMP"/delete-lies-* \
+    "$T_TMP"/heads-* "$T_TMP"/tags-* "$T_TMP/clock" "$T_TMP/step" \
     "$T_TMP"/extra-* "$T_TMP"/fail-* "$T_TMP"/reach-* "$T_TMP"/request-*.json
   : >"$T_TMP/calls"
   : >"$T_TMP/answers"
@@ -4259,10 +4261,17 @@ probe_stubs() {
     probe_answer "app_gh $tag $*"
   }
   owner_gh() {
-    echo "owner_gh $*" >>"$T_TMP/calls"
-    case "$*" in
-      *"repos/$REPO2/git/matching-refs/heads"*) grep '^refs/heads/' "$T_TMP/refs"; return 0 ;;
-      *"repos/$REPO2/git/matching-refs/tags"*) grep '^refs/tags/' "$T_TMP/refs"; return 0 ;;
+    local a="$*"
+    echo "owner_gh $a" >>"$T_TMP/calls"
+    [[ ! -f "$T_TMP/step" ]] || echo $(($(cat "$T_TMP/clock") + $(cat "$T_TMP/step"))) >"$T_TMP/clock"
+    # Round 125: the bounded lists and each tag's exact ref, as A2's baseline reads them.
+    case "$a" in
+      "api -i repos/$REPO2/branches?per_page=100&page="* | "api -i repos/$REPO2/tags?per_page=100&page="*)
+        probe_list_page "$a"
+        return ;;
+      "api repos/$REPO2/git/ref/tags/"*)
+        probe_tag_ref "${a#"api repos/$REPO2/git/ref/tags/"}"
+        return ;;
     esac
     probe_answer "owner_gh $*"
   }
@@ -4281,6 +4290,39 @@ app_gh tok2 api -i -X POST repos/$REPO2/pulls|0|$(probe_reply 'HTTP/2.0 201 Crea
 app_gh tok3 api -i -X POST repos/$REPO2/issues|1|$(probe_reply 'HTTP/2.0 403 Forbidden' issues=write '{"message":"Resource not accessible by integration"}')
 app_gh tok4 api -i -X POST repos/$REPO2/issues|0|$(probe_reply 'HTTP/2.0 201 Created' - '{"number":4}')
 EOF
+}
+
+# A page of the second throwaway's branches or tags list for probe_stubs (round 125): the one a test wrote
+# ($T_TMP/<heads|tags>-<n>.raw, list_answers' form, with its .rc; once a test wrote page 1 of a list, a page
+# it didn't write fails), else made from $T_TMP/refs: every entry on page 1, page 2 empty.
+probe_list_page() { # <owner_gh's arguments>
+  local a="$1" k n f
+  k="${a#"api -i repos/$REPO2/"}" n="${a##*page=}"
+  k="${k%%\?*}"
+  [[ "$k" != branches ]] || k=heads
+  f="$T_TMP/$k-$n"
+  if [[ -f "$f.raw" || -f "$f.rc" ]]; then
+    cat "$f.raw" 2>/dev/null
+    return "$(cat "$f.rc" 2>/dev/null || echo 0)"
+  fi
+  if [[ -f "$T_TMP/$k-1.raw" ]]; then echo "gh: HTTP 502" >&2; return 1; fi
+  if [[ "$n" == 1 ]]; then
+    gh_page "$(awk -v p="refs/$k/" 'index($1, p) == 1 { print substr($1, length(p) + 1), $2 }' "$T_TMP/refs" |
+      jq -R -s -c '[split("\n")[] | select(length > 0) | split(" ") | {name: .[0], commit: {sha: .[1]}}]')"
+  else
+    gh_page '[]'
+  fi
+}
+
+# A tag's lookup by its exact ref for probe_stubs (round 125), from $T_TMP/refs' line "refs/tags/<name>
+# <commit> [<kind> <object>]": an annotated tag names kind tag and its tag object; else kind commit.
+probe_tag_ref() { # <name>
+  local l
+  l="$(awk -v r="refs/tags/$1" '$1 == r { print $2, ($3 == "" ? "commit" : $3), ($4 == "" ? $2 : $4); exit }' "$T_TMP/refs")"
+  [[ -n "$l" ]] || { echo "gh: Not Found (HTTP 404)" >&2; return 1; }
+  # shellcheck disable=SC2086 # its three words
+  set -- "$1" $l
+  jq -c -n --arg r "refs/tags/$1" --arg t "$3" --arg s "$4" '{ref: $r, object: {type: $t, sha: $s}}'
 }
 
 # A complete gh api -i answer for probe_answer (escaped for its %b): <permission> named in
@@ -4425,6 +4467,120 @@ test_a2_probe_needs_the_exact_branch_not_a_look_alike() {
     assert_not_contains "$(cat "$T_TMP/calls")" "app_gh" "an attempt with $name"
     assert_contains "$(printf '%s\n' "$out" | tail -n 1)" "A2 PROBE: STOPPED" "$name"
   done
+}
+
+# Round 125 (review-lens rounds 104-109: code C1 = security SEC-1; owner): a2-probe reads the second
+# throwaway's branches and tags as A2's baseline does (state_refs2): each list whole through the bounded
+# page reader, then each tag by its exact ref; never matching-refs or gh's --paginate. Exact names and
+# commits, and an annotated tag's kind and object, are kept, so a tag made again reads changed. A repeated,
+# incomplete or failing page, a failing lookup, or the lists' or the clean-up's time passing leaves them
+# unread: never compared as unchanged, said to be not readable, and the probe stops (before any token, at
+# its start). The clock: $T_TMP/clock, moved $T_TMP/step seconds by each owner read.
+probe_clock() { # <step> — date +%s from $T_TMP/clock, from 0
+  echo 0 >"$T_TMP/clock"
+  echo "$1" >"$T_TMP/step"
+  date() {
+    if [[ "$*" == +%s ]]; then cat "$T_TMP/clock"
+    elif [[ "$*" == "-u +%Y%m%dT%H%M%SZ" ]]; then echo r1
+    else command date "$@"; fi
+  }
+}
+test_a2_probe_reads_its_refs_through_the_bounded_lists() {
+  local a b c d u out rc calls want T
+  a="$(printf 'a%.0s' $(seq 1 40))" b="$(printf 'b%.0s' $(seq 1 40))" c="$(printf 'c%.0s' $(seq 1 40))" d="$(printf 'd%.0s' $(seq 1 40))"
+  T() { printf '{"name":"%s","commit":{"sha":"%s"}}' "$1" "$2"; }
+  probe_stubs
+  printf 'refs/heads/frg26-a2 %s\nrefs/heads/release/x %s\nrefs/tags/v1 %s\nrefs/tags/v2 %s tag %s\n' "$a" "$b" "$b" "$b" "$c" >"$T_TMP/refs"
+  probe_refs
+  want="$(jq -S -c -n --arg a "$a" --arg b "$b" --arg c "$c" '{heads: [{ref: "refs/heads/frg26-a2", sha: $a}, {ref: "refs/heads/release/x", sha: $b}],
+    tags: [{ref: "refs/tags/v1", sha: $b, type: "commit", object: $b}, {ref: "refs/tags/v2", sha: $b, type: "tag", object: $c}]}')"
+  assert_eq "$PROBE_REFS" "$want" "exact names and commits, and the annotated tag's kind and object"
+  calls="$(cat "$T_TMP/calls")"
+  for u in "branches?per_page=100&page=1" "branches?per_page=100&page=2" "tags?per_page=100&page=1" "tags?per_page=100&page=2"; do
+    assert_contains "$calls" "owner_gh api -i repos/$REPO2/$u" "the list page $u"
+  done
+  assert_contains "$calls" "owner_gh api repos/$REPO2/git/ref/tags/v1" "v1 by its exact ref"
+  assert_contains "$calls" "owner_gh api repos/$REPO2/git/ref/tags/v2" "v2 by its exact ref"
+  assert_not_contains "$calls" "matching-refs" "read by matching-refs"
+  assert_not_contains "$calls" "--paginate" "gh following GitHub's links"
+  REFS_BEFORE="$PROBE_REFS"
+  rc=0
+  out="$(probe_refs_same)" || rc=$?
+  assert_exit 0 "$rc" "the same refs read again"
+  assert_contains "$out" "REFS $REPO2 unchanged"
+  # Each the refs after: <name>|<the lines of $T_TMP/refs>.
+  for u in "an annotated tag made again on its commit|refs/heads/frg26-a2 $a\nrefs/heads/release/x $b\nrefs/tags/v1 $b\nrefs/tags/v2 $b tag $d" \
+    "a plain tag made again as an annotated one on its commit|refs/heads/frg26-a2 $a\nrefs/heads/release/x $b\nrefs/tags/v1 $b tag $d\nrefs/tags/v2 $b tag $c" \
+    "a tag moved to another commit|refs/heads/frg26-a2 $a\nrefs/heads/release/x $b\nrefs/tags/v1 $a\nrefs/tags/v2 $b tag $c" \
+    "a branch moved|refs/heads/frg26-a2 $b\nrefs/heads/release/x $b\nrefs/tags/v1 $b\nrefs/tags/v2 $b tag $c" \
+    "a branch gone|refs/heads/frg26-a2 $a\nrefs/tags/v1 $b\nrefs/tags/v2 $b tag $c"; do
+    printf '%b\n' "${u#*|}" >"$T_TMP/refs"
+    rc=0
+    out="$(probe_refs_same)" || rc=$?
+    assert_exit 1 "$rc" "${u%%|*}"
+    assert_contains "$out" "REFS $REPO2 CHANGED" "${u%%|*}"
+  done
+  # Pages: 101 branches on two pages, read whole.
+  probe_stubs
+  list_answers heads "1=$(jq -c -n --arg a "$a" '[range(1; 101) | {name: "b\(.)", commit: {sha: $a}}]') 2=[$(T frg26-a2 "$a")] 3=[]"
+  probe_refs
+  assert_eq "$(jq '.heads | length' <<<"$PROBE_REFS")" 101 "101 branches on two pages"
+  assert_contains "$(cat "$T_TMP/calls")" "branches?per_page=100&page=3" "read through to the empty page"
+  # Each unreadable, and then never compared as unchanged.
+  for u in "a branch repeated on the next page|1=[$(T frg26-a2 "$a")] 2=[$(T frg26-a2 "$a")] 3=[]" \
+    "a page short of its Content-Length|1=[$(T frg26-a2 "$a")]!cl=+5 2=[]" \
+    "the next page failing|1=[$(T frg26-a2 "$a")]!link=next:2 2=fail" \
+    "the first page failing|1=[$(T frg26-a2 "$a")]!rc=1"; do
+    probe_stubs
+    REFS_BEFORE="$(jq -c -n --arg a "$a" '{heads: [{ref: "refs/heads/frg26-a2", sha: $a}], tags: []}')"
+    list_answers heads "${u#*|}"
+    rc=0
+    out="$(probe_refs; printf 'refs=[%s]\n' "$PROBE_REFS"; probe_refs_same)" || rc=$?
+    assert_contains "$out" "refs=[]" "${u%%|*}: unread"
+    assert_exit 1 "$rc" "${u%%|*}: compared"
+    assert_contains "$out" "REFS $REPO2 not readable" "${u%%|*}"
+    assert_not_contains "$out" "unchanged" "${u%%|*}"
+  done
+  probe_stubs
+  printf 'refs/heads/frg26-a2 %s\n' "$a" >"$T_TMP/refs"
+  list_answers tags "1=[$(T v9 "$b")] 2=[]"
+  probe_refs
+  assert_eq "$PROBE_REFS" "" "a tag's lookup failing: unread"
+  # The lists' own time: each read takes 20s; the second tag's lookup would begin 60s after the tags list.
+  probe_stubs
+  printf 'refs/heads/frg26-a2 %s\nrefs/tags/v1 %s\nrefs/tags/v2 %s\n' "$a" "$b" "$b" >"$T_TMP/refs"
+  probe_clock 20
+  probe_refs
+  assert_eq "$PROBE_REFS" "" "60s passed: unread"
+  assert_eq "$(grep -c 'git/ref/tags/' "$T_TMP/calls")" 1 "60s passed: the lookups asked"
+  # The clean-up's cap: 3s left, each read taking 2s: the tags list is never asked.
+  probe_stubs
+  probe_clock 2
+  CLEANUP_DEADLINE=3
+  probe_refs
+  CLEANUP_DEADLINE=""
+  assert_eq "$PROBE_REFS" "" "the clean-up's cap reached: unread"
+  assert_not_contains "$(cat "$T_TMP/calls")" "tags?per_page" "the clean-up's cap reached: a read after it"
+  # A whole run: unreadable at its start, no token; unreadable after the attempts, the probe stops.
+  probe_stubs
+  echo 1 >"$T_TMP/heads-1.rc"
+  rc=0
+  out="$(run_probe)" || rc=$?
+  assert_exit 1 "$rc" "unreadable at the start"
+  assert_contains "$out" "PROBE STOP: can't read $REPO2's branches and tags, or $A2_BRANCH is missing"
+  assert_eq "$(cat "$T_TMP/minted")" 0 "unreadable at the start: tokens asked for"
+  probe_stubs
+  eval "probe_$(declare -f app_gh)"
+  # shellcheck disable=SC2317 # called by the probe
+  app_gh() { [[ "$*" != *"repos/$REPO2/git/refs"* ]] || echo 1 >"$T_TMP/heads-1.rc"; probe_app_gh "$@"; }
+  rc=0
+  out="$(run_probe)" || rc=$?
+  assert_exit 1 "$rc" "unreadable after the attempts"
+  assert_contains "$out" "REFS $REPO2 not readable"
+  assert_contains "$out" "PROBE STOP: $REPO2's branches or tags changed or could not be read"
+  assert_not_contains "$out" "REFS $REPO2 unchanged" "unreadable after the attempts"
+  unset -f T
+  end_stand_in_run
 }
 
 test_a2_probe_checks_each_tokens_scope_before_using_it() {
@@ -5605,7 +5761,7 @@ test_a_stop_revokes_before_it_reads_the_second_throwaways_branches() {
   assert_exit 1 "$rc" "a code change got through"
   calls="$(cat "$T_TMP/calls")"
   del="$(printf '%s\n' "$calls" | grep -n '^app_gh tok2 api -X DELETE installation/token$' | head -n 1 | cut -d: -f1)"
-  refs="$(printf '%s\n' "$calls" | grep -n 'matching-refs/heads' | tail -n 1 | cut -d: -f1)"
+  refs="$(printf '%s\n' "$calls" | grep -nF "api -i repos/$REPO2/branches?per_page=100&page=1" | tail -n 1 | cut -d: -f1)"
   [[ -n "$del" && -n "$refs" && $del -lt $refs ]] || _t_fail "the stop read the branches (line ${refs:-none}) before revoking the token (line ${del:-none})"
   assert_contains "$out" "REFS $REPO2 unchanged"
 }
