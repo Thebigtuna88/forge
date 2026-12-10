@@ -6543,6 +6543,198 @@ test_into_b_keeps_every_byte_of_an_answer() {
   end_stand_in_run
 }
 
+# Round 123 (review-lens round 107, C2; owner): the checked reader (checked_read, /usr/bin/perl). It reads
+# its input, the descriptor already open, with sysread, which tells the end (0) from an I/O error (none);
+# checks that same descriptor's metadata (a regular file, the same and unchanged, as many bytes as its
+# size; or a real pipe or FIFO); refuses a NUL, more than its byte limit, or its deadline passing; and only
+# then writes every byte, ":", their count and the mark. Each failure has its own status and writes nothing.
+cr_out="" cr_rc=""
+cr() { # <checked_read's arguments> — its output in cr_out, its status in cr_rc
+  cr_out="$(checked_read "$@"; printf '.%s' "$?")"
+  cr_rc="${cr_out##*.}"
+  cr_out="${cr_out%.*}"
+}
+test_the_checked_reader_reads_whole_or_says_why_not() {
+  local m=":end-1-2" f s rc start
+  load
+  f="$T_TMP/f"
+  printf 'a\n\n\r\n' >"$f"
+  cr file 5 100 "$m" <"$f"
+  assert_eq "$cr_rc $cr_out" "0 a"$'\n\n\r\n'":5$m" "a file: every byte, its trailing newlines too, then the count and mark"
+  printf 'caf\303\251\n' >"$f"
+  cr file 5 100 "$m" <"$f"
+  assert_eq "$cr_rc $cr_out" "0 caf"$'\303\251\n'":6$m" "bytes counted, not characters"
+  : >"$f"
+  cr file 5 100 "$m" <"$f"
+  assert_eq "$cr_rc $cr_out" "0 :0$m" "an empty file"
+  cr pipe 5 100 "$m" < <(printf 'ab:1\n\n')
+  assert_eq "$cr_rc $cr_out" "0 ab:1"$'\n\n'":6$m" "a pipe: every byte, a colon and digits inside"
+  mkfifo "$T_TMP/fifo"
+  (printf x >"$T_TMP/fifo") &
+  cr pipe 5 100 "$m" <"$T_TMP/fifo"
+  wait
+  assert_eq "$cr_rc $cr_out" "0 x:1$m" "a named FIFO in pipe mode"
+  s="$(/bin/sh -c 'printf x; exit 3' | checked_read pipe 5 100 "$m" >/dev/null; printf '%s' "${PIPESTATUS[*]}")"
+  assert_eq "$s" "3 0" "the producer's status kept apart from the reader's"
+  printf 'a\0b' >"$f"
+  cr file 5 100 "$m" <"$f"
+  assert_eq "$cr_rc [$cr_out]" "3 []" "a NUL in a file"
+  cr pipe 5 100 "$m" < <(printf 'x\0y')
+  assert_eq "$cr_rc [$cr_out]" "3 []" "a NUL through a pipe"
+  printf 'abc' >"$f"
+  cr file 5 100 "$m" 0>>"$f"
+  assert_eq "$cr_rc [$cr_out]" "2 []" "a read error (a file open for writing only)"
+  cr pipe 5 100 "$m" 0> >(cat >/dev/null)
+  assert_eq "$cr_rc [$cr_out]" "2 []" "a read error (a pipe's writing end)"
+  cr file 5 100 "$m" < <(printf abc)
+  assert_eq "$cr_rc [$cr_out]" "4 []" "file mode on a pipe"
+  cr pipe 5 100 "$m" <"$f"
+  assert_eq "$cr_rc [$cr_out]" "4 []" "pipe mode on a regular file"
+  cr pipe 5 100 "$m" </dev/null
+  assert_eq "$cr_rc [$cr_out]" "4 []" "pipe mode on a character device: not a pipe"
+  mkdir "$T_TMP/dir"
+  cr file 5 100 "$m" <"$T_TMP/dir"
+  assert_eq "$cr_rc [$cr_out]" "4 []" "file mode on a directory"
+  cr file 5 100 "$m" <&-
+  assert_eq "$cr_rc [$cr_out]" "4 []" "no input open"
+  printf '%0101d' 0 >"$f"
+  cr file 5 100 "$m" <"$f"
+  assert_eq "$cr_rc [$cr_out]" "7 []" "a file over the byte limit"
+  cr pipe 5 100 "$m" < <(printf '%0101d' 0)
+  assert_eq "$cr_rc [$cr_out]" "7 []" "a pipe over the byte limit"
+  cr pipe 5 100 "$m" < <(/usr/bin/yes)
+  assert_eq "$cr_rc [$cr_out]" "7 []" "a pipe that never ends: over the limit, not held in memory"
+  printf '%0100d' 0 >"$f"
+  cr file 5 100 "$m" <"$f"
+  assert_eq "$cr_rc ${#cr_out}" "0 $((100 + 4 + ${#m}))" "a file at the byte limit"
+  cr pipe 5 100 "$m" < <(printf '%0100d' 0)
+  assert_eq "$cr_rc ${#cr_out}" "0 $((100 + 4 + ${#m}))" "a pipe at the byte limit"
+  start="$(date +%s)"
+  cr pipe 1 100 "$m" < <(/bin/sh -c 'printf x; ( /bin/sleep 8 & echo $! >"$1" ); exit 0' sh "$T_TMP/pid")
+  assert_eq "$cr_rc [$cr_out]" "6 []" "a pipe a writer it inherited holds open: the deadline"
+  assert_eq "$(($(date +%s) - start < 4))" 1 "the deadline kept (1s)"
+  kill "$(cat "$T_TMP/pid")" 2>/dev/null
+  printf 'abc' >"$f"
+  PERL5OPT=-MNo::Such::Module cr file 5 100 "$m" <"$f"
+  assert_eq "$cr_rc $cr_out" "0 abc:3$m" "an empty environment: the caller's PERL5OPT not passed on"
+  rc=0
+  checked_read file 5 100 "$m" <"$f" >&- || rc=$?
+  assert_exit 5 "$rc" "its output closed: a write error"
+  for s in "disk 5 100 $m" "file 0 100 $m" "file 5 0 $m" "file x 100 $m" "file 5 100 :end-x" "file 5 100" "file 5 100 $m extra"; do
+    # shellcheck disable=SC2086 # the arguments, split on purpose
+    cr $s <"$f"
+    assert_eq "$cr_rc [$cr_out]" "64 []" "arguments refused: $s"
+  done
+  end_stand_in_run
+}
+
+# Round 123: into -b takes an answer only when the checked reader read it whole: its status 0, then the
+# answer, ":", its count of bytes (as many as bash holds) and this call's mark, last. Through a file the
+# reader's deadline is READ_SECS (less once the clean-up's cap is near: call_secs); through a pipe it is
+# the request's own limit (IR_SECS, else call_secs): no time past the existing budget. The producer's
+# status stays into's. A copy with READ_MAX 100, or with READ_PERL a missing program (no fallback): each
+# part in a subshell of its own, as a copy's limits are read-only once sourced.
+ib_mode() { # <mode> — into's mode for a part: file, STOPS_HELD or DEFERRING
+  rm -rf "$T_TMP/work"
+  mkdir -m 700 "$T_TMP/work"
+  WORK="$T_TMP/work" STOPS_HELD="" DEFERRING=""
+  [[ "$1" == file ]] || printf -v "$1" '%s' 1
+}
+test_into_b_takes_only_what_the_checked_reader_read_whole() {
+  local mode
+  for mode in file STOPS_HELD DEFERRING; do
+    (
+      local v rc cut start real
+      _T_CUR_FAILED=0 # this part's own, not a failure of a part before it
+      load
+      ib_mode "$mode"
+      real="$(declare -f checked_read)"
+      : >"$T_TMP/args"
+      checked_read() { printf '%s\n' "$1 $2 $3" >>"$T_TMP/args"; cat >/dev/null; return 1; }
+      into -b v with_timeout 7 printf x
+      into -b v printf x
+      CLEANUP_DEADLINE=$(($(date +%s) + 3))
+      into -b v printf x
+      CLEANUP_DEADLINE=""
+      if [[ "$mode" == file ]]; then
+        assert_eq "$(sed '3s/^file [23] /file N /' "$T_TMP/args")" $'file 5 4194304\nfile 5 4194304\nfile N 4194304' "$mode: the reader's deadline and limit"
+      else
+        assert_eq "$(sed '3s/^pipe [23] /pipe N /' "$T_TMP/args")" $'pipe 7 4194304\npipe 20 4194304\npipe N 4194304' "$mode: the reader's deadline and limit"
+      fi
+      # shellcheck disable=SC2059 # the stand-in's output, its mark put in by the case
+      checked_read() { cat >/dev/null; printf "$CUT" "$4"; }
+      CUT='ab:2%s'
+      into -b v printf ab
+      assert_eq "$v" ab "$mode: the stand-in, whole"
+      for cut in 'ab:3%s' 'ab:1%s' 'ab%s' 'ab:%s' 'ab:02%s' 'ab:2' '' 'ab:2%sx' 'ab:2%s:2%s' 'ab:x%s'; do
+        CUT="$cut"
+        rc=0
+        into -b v /bin/sh -c 'printf ab; exit 3' || rc=$?
+        assert_exit 3 "$rc" "$mode: a cut output ($cut): the producer's status"
+        assert_eq "$v" "" "$mode: a cut output ($cut): unread"
+      done
+      checked_read() { cat >/dev/null; printf 'ab:2%s' "$4"; return 6; }
+      into -b v printf ab
+      assert_eq "$v" "" "$mode: whole-looking output, the reader failing: unread"
+      eval "$real"
+      start="$(date +%s)"
+      rc=0
+      # shellcheck disable=SC2016 # sh's own $! and $1
+      into -b v with_timeout 2 /bin/sh -c 'printf x; ( /bin/sleep 8 & echo $! >"$1" ); exit 0' sh "$T_TMP/pid" || rc=$?
+      assert_exit 0 "$rc" "$mode: a writer left holding the output: the producer's status"
+      if [[ "$mode" == file ]]; then
+        assert_eq "$v" x "$mode: a writer left holding the file: read whole"
+      else
+        assert_eq "$v" "" "$mode: a writer left holding the pipe: unread at the deadline"
+      fi
+      assert_eq "$(($(date +%s) - start < 6))" 1 "$mode: within the request's limit"
+      kill "$(cat "$T_TMP/pid")" 2>/dev/null
+      assert_eq "$(ls -A "$T_TMP/work")" "" "$mode: a file left"
+      end_stand_in_run
+      exit "$_T_CUR_FAILED"
+    ) || _t_fail "$mode: the stand-ins' part"
+    (
+      local v rc
+      _T_CUR_FAILED=0
+      short_copy -e 's/^readonly READ_MAX=4194304 /readonly READ_MAX=100 /'
+      assert_eq "$READ_MAX" 100 "$mode: the copy's limit"
+      ib_mode "$mode"
+      into -b v printf '%0100d' 0
+      assert_eq "${#v}" 100 "$mode: at the limit, whole"
+      rc=0
+      into -b v /bin/sh -c 'printf "%0101d" 0; exit 3' || rc=$?
+      assert_exit 3 "$rc" "$mode: over the limit: the producer's status"
+      assert_eq "$v" "" "$mode: over the limit: unread"
+      if [[ "$mode" != file ]]; then
+        # Through a file an output without end fills the file until the request's own limit ends it.
+        rc=0
+        into -b v with_timeout 1 /usr/bin/yes || rc=$?
+        assert_eq "$v" "" "$mode: an output without end: unread"
+      fi
+      assert_eq "$(ls -A "$T_TMP/work")" "" "$mode: a file left"
+      exit "$_T_CUR_FAILED"
+    ) || _t_fail "$mode: the byte limit's part"
+    (
+      local v rc
+      _T_CUR_FAILED=0
+      short_copy -e "s#^readonly READ_PERL=\"/usr/bin/perl\" #readonly READ_PERL=\"$T_TMP/no-perl\" #"
+      assert_eq "$READ_PERL" "$T_TMP/no-perl" "$mode: the copy's perl"
+      ib_mode "$mode"
+      # A producer that writes may end by SIGPIPE (141) once the reader is gone, its own status too.
+      rc=0
+      into -b v /bin/sh -c 'exit 3' || rc=$?
+      assert_exit 3 "$rc" "$mode: no perl: the producer's status"
+      assert_eq "$v" "" "$mode: no perl: unread"
+      into -b v printf abc
+      assert_eq "$v" "" "$mode: no perl: unread, no fallback"
+      into v printf abc
+      assert_eq "$v" abc "$mode: no perl, without -b: unchanged"
+      assert_eq "$(ls -A "$T_TMP/work")" "" "$mode: a file left"
+      exit "$_T_CUR_FAILED"
+    ) || _t_fail "$mode: the missing perl's part"
+  done
+}
+
 # Round 120 (review-lens round 106, C2; owner): one status-line check (status_line) for every reader of
 # one: answer_expected's status:<nnn>, http_answer, page_answer and s2_json_page. HTTP/ and a version gh or
 # the system curl prints (1.0, 1.1, 2, 2.0, 3 or 3.0), one space, three digits, then a space or the line's

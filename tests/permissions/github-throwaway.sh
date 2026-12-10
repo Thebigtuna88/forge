@@ -121,6 +121,9 @@ readonly TAG_MAX=100      # the most tags A2's baseline looks up, each by its ex
 # accepted).
 readonly APP_API_CURL="/usr/bin/curl" # the app's API attempts' only program
 readonly FD_LIST="/dev/fd" # where a process's own open descriptors are listed (round 116)
+readonly READ_PERL="/usr/bin/perl" # the checked reader's only program, macOS's own (round 123, owner): none, no answer read
+readonly READ_MAX=4194304 # the most bytes into -b takes from one answer (round 123)
+readonly READ_SECS=5      # the checked reader's limit for an answer already in a file (round 123)
 CLEANUP_DEADLINE=""
 HELD_KEPT=""        # tokens this run stored for a later check: never revoked by its clean-up
 CONFIRMED_TOKENS="" # tokens confirmed revoked, outside a2-probe: see revocation_judged
@@ -719,12 +722,17 @@ capture() {
 # newlines too, and the status, as ever, is the command's alone.
 # Round 120 (review-lens round 106, C1, SEC-2; owner): the end mark and the status are this capture's,
 # never the job's: in memory the job runs in a subshell of its own, whose exit ends only that, and the
-# capture then puts its own suffix last: pass_bytes's word on NULs (0: none) and a mark made for this
-# call. A mark the job prints (it can see this function's locals) is only content. The output is read
-# through pass_bytes, which finds a NUL byte on the bytes themselves, before bash could drop it: an
-# output with one, or without the suffix, is unread and empty, whatever the command's status.
+# capture then puts its own suffix last, after a mark made for this call. A mark the job prints (it can
+# see this function's locals) is only content.
+# Round 123 (review-lens round 107, C2; owner): with -b the output is read by the checked reader
+# (checked_read), never by bash's read, which can't tell a read error from the end: through the file, the
+# one it opens, within READ_SECS (call_secs: never past the clean-up's cap); in memory through the job's
+# pipe, within the request's own limit (IR_SECS, else CALL_SECS; call_secs too). The command's status
+# stays its own; the reader's decides only whether its output is read (read_whole). An output it doesn't
+# read whole (an I/O error, a NUL, the file not as it was, more than READ_MAX bytes, its deadline, no perl)
+# is unread and empty, whatever the command's status.
 into() { # [-2] [-b] <var> <command…>
-  local _i_both="" _i_bytes="" _i_mark _i_var _i_f _i_pid _i_rc=0 _i_out="" _i_n="" _i_unread="" _i_expect="$WRITE_EXPECT"
+  local _i_both="" _i_bytes="" _i_mark _i_var _i_f _i_pid _i_rc=0 _i_out="" _i_n="" _i_unread="" _i_expect="$WRITE_EXPECT" _i_secs
   WRITE_EXPECT=""
   while :; do
     case "$1" in
@@ -745,14 +753,16 @@ into() { # [-2] [-b] <var> <command…>
   fi
   if [[ -n "$STOPS_HELD$DEFERRING" ]]; then
     if [[ -n "$_i_bytes" ]]; then
+      _i_secs="$(call_secs "${IR_SECS:-$CALL_SECS}")"
       _i_out="$(
         exec 3>&- 8<&-
-        ([[ -z "$_i_both" ]] || exec 2>&1; in_job "$@") | pass_bytes
+        ([[ -z "$_i_both" ]] || exec 2>&1; in_job "$@") | checked_read pipe "$_i_secs" "$READ_MAX" "$_i_mark"
         _i_s=("${PIPESTATUS[@]}")
-        printf '%s%s' "${_i_s[1]}" "$_i_mark"
+        printf '%s' "${_i_s[1]}"
         exit "${_i_s[0]}"
       )" || _i_rc=$?
-      if [[ "$_i_out" == *"0$_i_mark" ]]; then _i_out="${_i_out%"0$_i_mark"}"; else _i_out="" _i_unread=1; fi
+      if read_whole "$_i_out" "$_i_mark"; then _i_out="$RW_OUT"; else _i_out="" _i_unread=1; fi
+      RW_OUT=""
     elif [[ -n "$_i_both" ]]; then
       _i_out="$(exec 3>&- 8<&- 2>&1; in_job "$@")" || _i_rc=$?
     else
@@ -770,11 +780,13 @@ into() { # [-2] [-b] <var> <command…>
     job_wait "$_i_pid" || _i_rc=$?
     jobs_drop "$_i_pid"
     if [[ -n "$_i_bytes" ]]; then
-      if [[ -f "$_i_f" ]] && _i_out="$(pass_bytes <"$_i_f"; printf '%s%s' "$?" "$_i_mark")" && [[ "$_i_out" == *"0$_i_mark" ]]; then
-        _i_out="${_i_out%"0$_i_mark"}"
+      _i_secs="$(call_secs "$READ_SECS")"
+      if [[ -f "$_i_f" ]] && _i_out="$(checked_read file "$_i_secs" "$READ_MAX" "$_i_mark" <"$_i_f"; printf '%s' "$?")" && read_whole "$_i_out" "$_i_mark"; then
+        _i_out="$RW_OUT"
       else
         _i_out="" _i_unread=1
       fi
+      RW_OUT=""
     elif [[ -f "$_i_f" ]] && _i_out="$(cat "$_i_f")"; then :; else _i_out="" _i_unread=1; fi
     rm -f "$_i_f"
   fi
@@ -786,18 +798,69 @@ into() { # [-2] [-b] <var> <command…>
 
 in_job() { IN_JOB=1; "$@"; } # <command…> — into's job (a subshell): what it means is into's to note
 
-# Its input to its output, but for any NUL byte (round 120, review-lens round 106 SEC-2; owner): each
-# one found as the delimiter read stops at, so it is told, not silently dropped as bash drops it from a
-# variable. 0 if there was none, 1 if there was.
-pass_bytes() {
-  local LC_ALL=C c="" nul=0
-  while IFS= read -r -d '' c; do
-    printf '%s' "$c"
-    nul=1
-  done
-  printf '%s' "$c"
-  return $nul
+# The checked reader (round 123, review-lens round 107 C2; owner): READ_PERL, with an empty environment
+# (no PERL5OPT, PERL5LIB or token of anyone's) and no module. It reads its input, the descriptor already
+# open, with sysread, which tells the end (0) from an I/O error (none); holds what it read, never more than
+# <max> bytes; and only once all is well writes it, ":", its count of bytes and <mark>, every write
+# checked. A file must be a regular file, the same one (device, inode), its size and modification time (s)
+# the same before and after, and as many bytes read as its size: matching metadata is no proof its
+# contents never changed (an open limit). A pipe must be a real pipe or FIFO; its end is its writers'
+# close, and that, with the command's own status, says nothing of whether an HTTP answer is whole (the
+# transport and answer checks stand apart). Its status: 0 whole; 2 a read error; 3 a NUL; 4 not the input
+# its mode needs, or the file not as it was; 5 a write error; 6 <seconds> passed (alarm); 7 over <max>;
+# 64 arguments refused. Any other (127: no perl) is a failure too: there is no fallback.
+checked_read() { # <file|pipe> <seconds> <max bytes> <mark> — its input: the open descriptor
+  /usr/bin/env -i "$READ_PERL" -e "$CHECKED_READER" -- "$@" 2>/dev/null
 }
+# shellcheck disable=SC2016 # perl's own $, never bash's
+readonly CHECKED_READER='
+my ($mode, $secs, $max, $mark) = @ARGV;
+exit 64 unless @ARGV == 4 && ($mode eq "file" || $mode eq "pipe") && $secs =~ /\A[1-9][0-9]{0,4}\z/
+  && $max =~ /\A[1-9][0-9]{0,9}\z/ && $mark =~ /\A:end-[0-9]+-[0-9]+\z/;
+$SIG{ALRM} = sub { exit 6 };
+alarm $secs;
+binmode STDIN;
+binmode STDOUT;
+my @before = stat STDIN or exit 4;
+if ($mode eq "file") { exit 4 unless -f _; exit 7 if $before[7] > $max } else { exit 4 unless -p _ }
+my ($buf, $n) = ("", 0);
+while (1) {
+  $n = sysread STDIN, $buf, 65536, length $buf;
+  exit 2 unless defined $n;
+  last if $n == 0;
+  exit 7 if length($buf) > $max;
+}
+exit 3 if index($buf, "\0") >= 0;
+if ($mode eq "file") {
+  my @after = stat STDIN or exit 4;
+  exit 4 unless $after[0] == $before[0] && $after[1] == $before[1] && $after[7] == $before[7]
+    && $after[9] == $before[9] && length($buf) == $before[7];
+}
+my $out = $buf . ":" . length($buf) . $mark;
+my $off = 0;
+while ($off < length $out) {
+  my $w = syswrite STDOUT, $out, length($out) - $off, $off;
+  exit 5 unless defined $w && $w > 0;
+  $off += $w;
+}
+exit 0;
+'
+
+# checked_read's output, then its status, as into -b takes them (round 123): the status 0 last, after
+# the mark; before it the answer, ":" and its count of bytes, as many as bash holds here (bash's own read
+# of the reader's output can only cut it short, and a cut one is unread). RW_OUT: the answer, else empty.
+read_whole() { # <output, then status> <mark>
+  local LC_ALL=C rest="$1" count
+  RW_OUT=""
+  [[ "$rest" == *"${2}0" ]] || return 1
+  rest="${rest%"${2}0"}"
+  count="${rest##*:}"
+  [[ "$rest" == *:* && "$count" =~ ^(0|[1-9][0-9]{0,9})$ ]] || return 1
+  rest="${rest%:*}"
+  [[ "${#rest}" == "$count" ]] || return 1
+  RW_OUT="$rest"
+}
+RW_OUT=""
 
 # What into is about to run, for its notes (round 109): the request's own words (request_what), its
 # time limit and whether it may write, past a leading "with_timeout <seconds>". A helper function is
