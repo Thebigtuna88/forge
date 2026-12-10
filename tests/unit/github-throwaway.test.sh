@@ -6629,11 +6629,15 @@ test_the_checked_reader_reads_whole_or_says_why_not() {
 }
 
 # Round 123: into -b takes an answer only when the checked reader read it whole: its status 0, then the
-# answer, ":", its count of bytes (as many as bash holds) and this call's mark, last. Through a file the
-# reader's deadline is READ_SECS (less once the clean-up's cap is near: call_secs); through a pipe it is
-# the request's own limit (IR_SECS, else call_secs): no time past the existing budget. The producer's
-# status stays into's. A copy with READ_MAX 100, or with READ_PERL a missing program (no fallback): each
-# part in a subshell of its own, as a copy's limits are read-only once sourced.
+# answer, ":", its count of bytes (as many as bash holds) and this call's mark, last. The pipe reader's
+# deadline is the request's own limit (IR_SECS, else call_secs): no time past the existing budget. The
+# producer's status stays into's. A copy with READ_MAX 100, or with READ_PERL a missing program (no
+# fallback): each part in a subshell of its own, as a copy's limits are read-only once sourced.
+# Round 124 (review-lens round 108, C1; owner): through a file too the job's output goes through the pipe
+# reader, inside the job, so it ends only once every writer, a child left behind too, has closed the pipe;
+# the file is read back (checked_read file, READ_SECS, call_secs) only once the job, the reader with it,
+# has ended. A child writing late but closing before the deadline: every byte, then the answer read as a
+# page; one holding the pipe past it: unread, the capture ended within the limit, no reader left.
 ib_mode() { # <mode> — into's mode for a part: file, STOPS_HELD or DEFERRING
   rm -rf "$T_TMP/work"
   mkdir -m 700 "$T_TMP/work"
@@ -6649,6 +6653,7 @@ test_into_b_takes_only_what_the_checked_reader_read_whole() {
       load
       ib_mode "$mode"
       real="$(declare -f checked_read)"
+      eval "real_$real"
       : >"$T_TMP/args"
       checked_read() { printf '%s\n' "$1 $2 $3" >>"$T_TMP/args"; cat >/dev/null; return 1; }
       into -b v with_timeout 7 printf x
@@ -6657,12 +6662,13 @@ test_into_b_takes_only_what_the_checked_reader_read_whole() {
       into -b v printf x
       CLEANUP_DEADLINE=""
       if [[ "$mode" == file ]]; then
-        assert_eq "$(sed '3s/^file [23] /file N /' "$T_TMP/args")" $'file 5 4194304\nfile 5 4194304\nfile N 4194304' "$mode: the reader's deadline and limit"
+        assert_eq "$(sed -E '5,6s/^(pipe|file) [23] /\1 N /' "$T_TMP/args")" $'pipe 7 4194304\nfile 5 4194368\npipe 20 4194304\nfile 5 4194368\npipe N 4194304\nfile N 4194368' "$mode: the readers' deadlines and limits"
       else
-        assert_eq "$(sed '3s/^pipe [23] /pipe N /' "$T_TMP/args")" $'pipe 7 4194304\npipe 20 4194304\npipe N 4194304' "$mode: the reader's deadline and limit"
+        assert_eq "$(sed -E '3s/^pipe [23] /pipe N /' "$T_TMP/args")" $'pipe 7 4194304\npipe 20 4194304\npipe N 4194304' "$mode: the reader's deadline and limit"
       fi
+      # The stand-ins stand in for the pipe reader; the file's own read back is the real one.
       # shellcheck disable=SC2059 # the stand-in's output, its mark put in by the case
-      checked_read() { cat >/dev/null; printf "$CUT" "$4"; }
+      checked_read() { if [[ "$1" == file ]]; then real_checked_read "$@"; return; fi; cat >/dev/null; printf "$CUT" "$4"; }
       CUT='ab:2%s'
       into -b v printf ab
       assert_eq "$v" ab "$mode: the stand-in, whole"
@@ -6673,7 +6679,7 @@ test_into_b_takes_only_what_the_checked_reader_read_whole() {
         assert_exit 3 "$rc" "$mode: a cut output ($cut): the producer's status"
         assert_eq "$v" "" "$mode: a cut output ($cut): unread"
       done
-      checked_read() { cat >/dev/null; printf 'ab:2%s' "$4"; return 6; }
+      checked_read() { if [[ "$1" == file ]]; then real_checked_read "$@"; return; fi; cat >/dev/null; printf 'ab:2%s' "$4"; return 6; }
       into -b v printf ab
       assert_eq "$v" "" "$mode: whole-looking output, the reader failing: unread"
       eval "$real"
@@ -6682,13 +6688,21 @@ test_into_b_takes_only_what_the_checked_reader_read_whole() {
       # shellcheck disable=SC2016 # sh's own $! and $1
       into -b v with_timeout 2 /bin/sh -c 'printf x; ( /bin/sleep 8 & echo $! >"$1" ); exit 0' sh "$T_TMP/pid" || rc=$?
       assert_exit 0 "$rc" "$mode: a writer left holding the output: the producer's status"
-      if [[ "$mode" == file ]]; then
-        assert_eq "$v" x "$mode: a writer left holding the file: read whole"
-      else
-        assert_eq "$v" "" "$mode: a writer left holding the pipe: unread at the deadline"
-      fi
-      assert_eq "$(($(date +%s) - start < 6))" 1 "$mode: within the request's limit"
+      assert_eq "$v" "" "$mode: a writer left holding the output: unread at the deadline"
+      assert_eq "$(($(date +%s) - start < 5))" 1 "$mode: ended within the request's limit (2s)"
+      assert_eq "$(pgrep -f -- ":end-$$-" || true)" "" "$mode: a reader left running"
       kill "$(cat "$T_TMP/pid")" 2>/dev/null
+      rc=0
+      into -b v with_timeout 5 /bin/sh -c 'printf a; ( /bin/sleep 1; printf b ) & exit 0' || rc=$?
+      assert_exit 0 "$rc" "$mode: a child writing late, closing in time: the producer's status"
+      assert_eq "$v" ab "$mode: a child writing late, closing in time: every byte"
+      # shellcheck disable=SC2317 # called by into
+      owner_gh() { /bin/sh -c 'printf "HTTP/2.0 200 OK\r\nContent-Length: 7\r\n\r\n[1,"; ( /bin/sleep 1; printf "2,3]" ) & exit 0'; }
+      rc=0
+      into -b v owner_gh api -i "repos/x/rulesets?per_page=100&page=1" || rc=$?
+      assert_exit 0 "$rc" "$mode: a page's body written late: the producer's status"
+      page_answer "$v" || _t_fail "$mode: a page's body written late: not read as a page"
+      assert_eq "$PA_BODY" "[1,2,3]" "$mode: a page's body written late: the whole body"
       assert_eq "$(ls -A "$T_TMP/work")" "" "$mode: a file left"
       end_stand_in_run
       exit "$_T_CUR_FAILED"
@@ -6733,6 +6747,35 @@ test_into_b_takes_only_what_the_checked_reader_read_whole() {
       exit "$_T_CUR_FAILED"
     ) || _t_fail "$mode: the missing perl's part"
   done
+}
+
+# Round 124 (owner): a stop (TERM to the run alone) while a paged list's page is being read through a file
+# (into -b inside into's job) acts at once, with the real limits: no further test action, the clean-up's
+# first revocation within 2s, and nothing of the capture left running: not the request's own process, not
+# the checked reader.
+paged_read() { local l; into l state_pages "repos/$REPO/rulesets" 'type == "array"' . id; }
+test_a_stop_during_a_paged_read_acts_at_once_and_leaves_no_reader() {
+  local child first
+  child=$(((RANDOM % 900 + 100) * 100 + 7)) # this run's own, as above
+  load
+  end_stand_in_run
+  WORK="$T_TMP/work"
+  request_tools "$child"
+  printf '%s\n' "rulesets?per_page" >"$T_TMP/hang-on"
+  # shellcheck disable=SC2016 # run inside the stopped run: $PPID there is the run itself
+  stopped_run_cleanup 0 "PHASE=open CLONE=\$WORK/clone" '/bin/sh -c "/bin/sleep 1; pgrep -f -- \"-- pipe [0-9]+ 4194304 :end-\" >$T_TMP/readers; date +%s >$T_TMP/stop-at; kill -TERM \$PPID" & paged_read; echo "NEXT TEST ACTION"'
+  [[ -s "$T_TMP/readers" ]] || _t_fail "no checked reader was running when the stop came"
+  assert_exit 143 "$RC" "the run's status (137: still running after 20s)"
+  ((SECS <= 4)) || _t_fail "ended ${SECS}s after it began; the stop came at 1s"
+  assert_not_contains "$OUT" "NEXT TEST ACTION" "a test action after the stop"
+  assert_eq "$(grep -cF -- "rulesets?per_page" "$T_TMP/tools")" 1 "how often the page was asked"
+  first="$(grep -m 1 'gh api -X DELETE installation/token' "$T_TMP/tools" | cut -d' ' -f1)"
+  if [[ -z "$first" ]] || (($(cat "$T_TMP/stop-at") + 2 < first)); then
+    _t_fail "the clean-up's first revocation came at ${first:-never}, not within 2s of the stop at $(cat "$T_TMP/stop-at")"
+  fi
+  assert_eq "$(still_running "$child")" "" "the request's own process still runs"
+  assert_eq "$(pgrep -f -- '-- pipe [0-9]+ 4194304 :end-' || true)" "" "a checked reader still runs"
+  assert_eq "$(printf '%s\n' "$OUT" | tail -n 1)" "CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3; NOT confirmed: none; nothing left undone"
 }
 
 # Round 120 (review-lens round 106, C2; owner): one status-line check (status_line) for every reader of

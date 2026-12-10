@@ -731,8 +731,14 @@ capture() {
 # stays its own; the reader's decides only whether its output is read (read_whole). An output it doesn't
 # read whole (an I/O error, a NUL, the file not as it was, more than READ_MAX bytes, its deadline, no perl)
 # is unread and empty, whatever the command's status.
+# Round 124 (review-lens round 108, C1; owner): through the file too, the job is into_piped: the command
+# through the pipe reader, within the request's own limit, so its output ends only once every writer, a
+# child left behind too, has closed the pipe, else the deadline makes it unread. The file then holds only
+# what this shell's own reader and job wrote, and is read back (checked_read file, a second mark) only
+# once the job, the reader with it, has ended: the answer is taken only with the reader's own status 0
+# (read_whole twice); the job's status, the command's, is checked apart from it.
 into() { # [-2] [-b] <var> <command…>
-  local _i_both="" _i_bytes="" _i_mark _i_var _i_f _i_pid _i_rc=0 _i_out="" _i_n="" _i_unread="" _i_expect="$WRITE_EXPECT" _i_secs
+  local _i_both="" _i_bytes="" _i_mark _i_var _i_f _i_pid _i_rc=0 _i_out="" _i_n="" _i_unread="" _i_expect="$WRITE_EXPECT" _i_secs _i_back
   WRITE_EXPECT=""
   while :; do
     case "$1" in
@@ -754,13 +760,7 @@ into() { # [-2] [-b] <var> <command…>
   if [[ -n "$STOPS_HELD$DEFERRING" ]]; then
     if [[ -n "$_i_bytes" ]]; then
       _i_secs="$(call_secs "${IR_SECS:-$CALL_SECS}")"
-      _i_out="$(
-        exec 3>&- 8<&-
-        ([[ -z "$_i_both" ]] || exec 2>&1; in_job "$@") | checked_read pipe "$_i_secs" "$READ_MAX" "$_i_mark"
-        _i_s=("${PIPESTATUS[@]}")
-        printf '%s' "${_i_s[1]}"
-        exit "${_i_s[0]}"
-      )" || _i_rc=$?
+      _i_out="$(into_piped "$_i_both" "$_i_secs" "$_i_mark" "$@")" || _i_rc=$?
       if read_whole "$_i_out" "$_i_mark"; then _i_out="$RW_OUT"; else _i_out="" _i_unread=1; fi
       RW_OUT=""
     elif [[ -n "$_i_both" ]]; then
@@ -770,7 +770,10 @@ into() { # [-2] [-b] <var> <command…>
     fi
   else
     _i_f="$(umask 077 && mktemp "${WORK:-${TMPDIR:-/tmp}}/out.XXXXXX" 2>/dev/null)" || die "can't make a file for a request's output"
-    if [[ -n "$_i_both" ]]; then
+    if [[ -n "$_i_bytes" ]]; then
+      _i_secs="$(call_secs "${IR_SECS:-$CALL_SECS}")"
+      into_piped "$_i_both" "$_i_secs" "$_i_mark" "$@" >"$_i_f" &
+    elif [[ -n "$_i_both" ]]; then
       in_job "$@" >"$_i_f" 2>&1 3>&- 8<&- &
     else
       in_job "$@" >"$_i_f" 3>&- 8<&- &
@@ -781,7 +784,9 @@ into() { # [-2] [-b] <var> <command…>
     jobs_drop "$_i_pid"
     if [[ -n "$_i_bytes" ]]; then
       _i_secs="$(call_secs "$READ_SECS")"
-      if [[ -f "$_i_f" ]] && _i_out="$(checked_read file "$_i_secs" "$READ_MAX" "$_i_mark" <"$_i_f"; printf '%s' "$?")" && read_whole "$_i_out" "$_i_mark"; then
+      _i_back=":end-$$-$RANDOM$RANDOM$RANDOM"
+      if [[ -f "$_i_f" ]] && _i_out="$(checked_read file "$_i_secs" $((READ_MAX + 64)) "$_i_back" <"$_i_f"; printf '%s' "$?")" \
+        && read_whole "$_i_out" "$_i_back" && read_whole "$RW_OUT" "$_i_mark"; then
         _i_out="$RW_OUT"
       else
         _i_out="" _i_unread=1
@@ -797,6 +802,20 @@ into() { # [-2] [-b] <var> <command…>
 }
 
 in_job() { IN_JOB=1; "$@"; } # <command…> — into's job (a subshell): what it means is into's to note
+
+# into -b's job, run only in a subshell of its own (a command substitution, or a job writing to into's
+# file; round 124): the command in a subshell of its own through the pipe reader, then the reader's
+# status; it ends with the command's. Fds 3 and 8 are closed with exec, as into's own are. Its output is
+# the reader's and its own alone: the command's goes only to the pipe.
+into_piped() { # <-2 or empty> <seconds> <mark> <command…>
+  local both="$1" secs="$2" mark="$3" _ip_s
+  shift 3
+  exec 3>&- 8<&-
+  ([[ -z "$both" ]] || exec 2>&1; in_job "$@") | checked_read pipe "$secs" "$READ_MAX" "$mark"
+  _ip_s=("${PIPESTATUS[@]}")
+  printf '%s' "${_ip_s[1]}"
+  exit "${_ip_s[0]}"
+}
 
 # The checked reader (round 123, review-lens round 107 C2; owner): READ_PERL, with an empty environment
 # (no PERL5OPT, PERL5LIB or token of anyone's) and no module. It reads its input, the descriptor already
