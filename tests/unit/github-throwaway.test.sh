@@ -6719,12 +6719,10 @@ test_into_b_takes_only_what_the_checked_reader_read_whole() {
       into -b v /bin/sh -c 'printf "%0101d" 0; exit 3' || rc=$?
       assert_exit 3 "$rc" "$mode: over the limit: the producer's status"
       assert_eq "$v" "" "$mode: over the limit: unread"
-      if [[ "$mode" != file ]]; then
-        # Through a file an output without end fills the file until the request's own limit ends it.
-        rc=0
-        into -b v with_timeout 1 /usr/bin/yes || rc=$?
-        assert_eq "$v" "" "$mode: an output without end: unread"
-      fi
+      # Round 124: through a file too, the pipe reader stops it at the limit, before the file.
+      rc=0
+      into -b v with_timeout 1 /usr/bin/yes || rc=$?
+      assert_eq "$v" "" "$mode: an output without end: unread"
       assert_eq "$(ls -A "$T_TMP/work")" "" "$mode: a file left"
       exit "$_T_CUR_FAILED"
     ) || _t_fail "$mode: the byte limit's part"
