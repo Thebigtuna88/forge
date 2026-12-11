@@ -5675,6 +5675,228 @@ test_a_stop_during_a_control_reaches_the_clean_up_at_once() {
   done
 }
 
+# Round 127 (owner; evidence 292, 294): bash 3.2's read of a pipe can drop the last byte of the line
+# it returns when a trap runs during that read. The control's pipe is read only by control_line_read,
+# which control_line runs in a subshell that ignores HUP, INT and TERM.
+test_a_controls_pipe_is_read_only_where_no_trap_can_run() {
+  local f readers=""
+  load
+  end_stand_in_run
+  while IFS= read -r f; do
+    [[ "$(declare -f "$f")" != *"<&8"* ]] || readers="$readers $f"
+  done < <(sed -n -E 's/^([a-z_][a-z0-9_]*)\(\) \{.*/\1/p' "$GT")
+  assert_eq "$readers" " control_line_read" "the functions that read the control's pipe"
+  assert_contains "$(declare -f control_line 2>&1)" "\$(trap '' HUP INT TERM; control_line_read \"\$1\")" "control_line's subshell"
+}
+
+# Round 127 (owner): control_line takes a line only whole, with its newline, and ends by its deadline
+# whatever comes: a line, a line with no newline before the pipe's end, the end and nothing, nothing in
+# time, half a line and then nothing in time. bash 3.2's read gives 1 at its timeout as at the pipe's
+# end, and drops a half line then: a timeout is told by the wait (2s here).
+test_control_line_takes_only_a_whole_line_and_ends_by_its_deadline() {
+  local case name writer want_rc want_line waits start took w
+  load
+  end_stand_in_run
+  for case in "a whole line|printf 'CONTROL control1 status 81\\n'; /bin/sleep 4|0|CONTROL control1 status 81|" \
+    "no newline, then the end|printf 'CONTROL control1 pid 4242'|1|CONTROL control1 pid 4242|" \
+    "the end, nothing|:|1||" \
+    "nothing in time|/bin/sleep 4|1||waits" \
+    "half a line, then nothing in time|printf 'CONTROL control1 sta'; /bin/sleep 4|1||waits"; do
+    IFS='|' read -r name writer want_rc want_line waits <<<"$case"
+    CL_RC="" CL_LINE=""
+    exec 8< <(eval "$writer")
+    w=$!
+    start="$(date +%s)"
+    control_line 2
+    took=$(($(date +%s) - start))
+    exec 8<&-
+    kill_tree "$w"
+    assert_eq "$CL_RC|$CL_LINE" "$want_rc|$want_line" "$name: the read's status and line (3: cut)"
+    ((took <= 3)) || _t_fail "$name: took ${took}s, over its 2s"
+    [[ -z "$waits" ]] || ((took >= 1)) || _t_fail "$name: ended at once (${took}s), not by its 2s"
+  done
+}
+
+# Round 127 (owner): what control_line's subshell sends back is used only if its framing (an end
+# mark), its byte count and its status all agree; anything else is a cut line (3), its text unused.
+test_control_line_uses_only_what_comes_back_whole() {
+  local case name sent want_rc want_line
+  load
+  end_stand_in_run
+  for case in "whole|0:26:CONTROL control1 status 81.|0|CONTROL control1 status 81" \
+    "its last byte lost|0:26:CONTROL control1 status 8.|3|" \
+    "a byte lost inside|0:26:CONTROL control1 sttus 81.|3|" \
+    "its end mark lost|0:26:CONTROL control1 status 81|3|" \
+    "its count lost|0::CONTROL control1 status 81.|3|" \
+    "its status not a number|x:26:CONTROL control1 status 81.|3|" \
+    "an end mark alone|.|3|" \
+    "nothing|<nothing>|3|" \
+    "colons and an end mark in the line|0:6:a:b:c..|0|a:b:c." \
+    "a half line at the pipe's end|1:5:CONTR.|1|CONTR"; do
+    IFS='|' read -r name sent want_rc want_line <<<"$case"
+    [[ "$sent" != "<nothing>" ]] || sent=""
+    control_line_read() { printf '%s' "$sent"; }
+    CL_RC="" CL_LINE=""
+    control_line 1
+    assert_eq "$CL_RC|$CL_LINE" "$want_rc|$want_line" "$name: the status and line (3: cut)"
+  done
+}
+
+# Round 127 (owner): a status line cut on its way back from control_line's subshell is no result:
+# the control stays pending, its tokens NOT confirmed.
+test_a_status_line_cut_on_its_way_back_is_no_result() {
+  local case name sent want
+  load
+  end_stand_in_run
+  for case in "whole|0:26:CONTROL control1 status 81.|yes" \
+    "a byte short|0:26:CONTROL control1 status 8.|none" \
+    "its end mark lost|0:26:CONTROL control1 status 81|none"; do
+    IFS='|' read -r name sent want <<<"$case"
+    control_line_read() { printf '%s' "$sent"; }
+    CONTROL_NAME=control1 CONTROL_MINTED_AT=3 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED=""
+    CONTROL_UNREC="" UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_WRAP=""
+    while control_read $((SECONDS + 3)); do :; done
+    control_judge control1 >/dev/null
+    if [[ "$want" == yes ]]; then
+      assert_eq "$CONTROL_CONFIRMED|$CONTROL_PARTIAL" " control1-token4|" "$name"
+    else
+      assert_eq "$CONTROL_CONFIRMED|$CONTROL_UNCONFIRMED|$CONTROL_PARTIAL" "||1" "$name: no result"
+    fi
+  done
+}
+
+# Round 127: a status the wrapper writes just after a read of the pipe timed out, as it ends, is still
+# read: once the wrapper is gone, what it wrote is read to the pipe's end (here the timeout is a
+# stand-in's, the wrapper already gone with its line in the pipe).
+test_a_status_written_as_a_read_times_out_is_still_read() {
+  local reads=0
+  load
+  end_stand_in_run
+  exec 8< <(printf 'CONTROL control1 status 81\n')
+  CONTROL_WRAP=$!
+  while kill -0 "$CONTROL_WRAP" 2>/dev/null; do /bin/sleep 0.1; done
+  eval "real_$(declare -f control_line)"
+  control_line() { # the first read: nothing within its second
+    reads=$((reads + 1))
+    if [[ $reads -eq 1 ]]; then CL_RC=1 CL_LINE=""; return 0; fi
+    real_control_line "$@"
+  }
+  CONTROL_NAME=control1 CONTROL_MINTED_AT=3 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED=""
+  CONTROL_UNREC="" UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" CONTROL_LINES="" CONTROL_PARTIAL=""
+  while control_read $((SECONDS + 3)); do :; done
+  exec 8<&-
+  control_judge control1 >/dev/null
+  assert_eq "$CONTROL_CONFIRMED|$CONTROL_PARTIAL" " control1-token4|" "the status in the pipe after the timed-out read"
+}
+
+# Round 127 (owner): the control's process id is taken only from its whole line, and used only if it
+# names the wrapper's one child, the control; a line that doesn't is no result and names no process to
+# stop. A stop then reaches no other process. (The wrapper's line is changed in a copy of
+# control_start; a cut id is never stopped, even before this fix, so no unknown process is signalled.)
+# shellcheck disable=SC2016 # the wrapper's own text, single-quoted on purpose: it expands it
+test_only_the_control_itself_is_ever_told_to_stop() {
+  local orig decoy
+  load
+  end_stand_in_run
+  probe_cmd() { /bin/sleep 2; }
+  orig="$(declare -f control_start)"
+  /bin/sleep 30 &
+  decoy=$!
+  pid_case() { # <name> <from> <to> <want: control | none> <no result: 1 or empty> <stop: yes | no>
+    local src="$orig" kids
+    [[ -z "$2" ]] || src=${orig/$2/$3}
+    eval "$src"
+    CONTROL_NAME=control1 CONTROLS=1 MINTED=3
+    defer_signals
+    control_start probe_cmd
+    kids="$(pgrep -P "$CONTROL_WRAP" 2>/dev/null 8<&-)"
+    if [[ "$4" == control ]]; then
+      assert_eq "$CONTROL_PID" "$kids" "$1: the control's id, as the wrapper's one child"
+      [[ -n "$CONTROL_WATCH" ]] || _t_fail "$1: no watchdog"
+    else
+      assert_eq "$CONTROL_PID|$CONTROL_WATCH" "|" "$1: a process to stop, and a watchdog for it"
+    fi
+    assert_eq "$CONTROL_PARTIAL" "$5" "$1: no result (1)"
+    if [[ "$6" == yes ]]; then control_stop 143; fi
+    control_end "" >/dev/null
+    kill -0 "$decoy" 2>/dev/null || _t_fail "$1: another process was stopped"
+  }
+  pid_case "the whole line" "" "" control "" yes
+  pid_case "another process's id" 'pid $c"' 'pid $decoy"' none 1 yes
+  pid_case "its id cut short" 'pid $c"' 'pid ${c%?}"' none 1 no
+  pid_case "no newline, then the end" 'echo "CONTROL $CONTROL_NAME pid $c"' 'printf %s "CONTROL $CONTROL_NAME pid $c"; exit 0' none 1 no
+  pid_case "half a line, then nothing in its 5s" 'echo "CONTROL $CONTROL_NAME pid $c"' 'printf %s "CONTROL $CONTROL_NAME pi"; /bin/sleep 6' none 1 yes
+  kill "$decoy"
+}
+
+# Round 127 (owner): a stop that comes while the control's process id is being read (the wrapper's
+# line late here) is acted on once it has come: the control is told to stop and settles its token,
+# and the run's clean-up collects it. (A stop during the result's read: the test above.)
+test_a_stop_during_the_controls_id_read_is_acted_on() {
+  local case sig rc_want first src
+  # shellcheck disable=SC2016 # the wrapper's own text, single-quoted on purpose: it expands it
+  local from='echo "CONTROL $CONTROL_NAME pid $c"' to='/bin/sleep 1; echo "CONTROL $CONTROL_NAME pid $c"'
+  loop_cmd() { request_token '{}'; while :; do with_timeout "$CALL_SECS" /bin/sleep 600; done; }
+  for case in TERM:143 HUP:129; do
+    IFS=: read -r sig rc_want <<<"$case"
+    cleanup_stubs
+    src="$(declare -f control_start)"
+    src=${src/$from/$to}
+    assert_contains "$src" "$to" "$sig: the wrapper's late line"
+    eval "$src"
+    # shellcheck disable=SC2016 # run inside the stopped run: $PPID there is the run itself
+    stopped_run_cleanup 0 "" '/bin/sh -c "/bin/sleep 0.3; date +%s >$T_TMP/stop-at; kill -'"$sig"' \$PPID" & control_token loop_cmd; echo "NEXT TEST ACTION"'
+    assert_exit "$rc_want" "$RC" "$sig: the run's status (137: still running after 20s)"
+    assert_not_contains "$OUT" "NEXT TEST ACTION" "$sig: a test action after the stop"
+    first="$(grep -m 1 'app_gh 1 api -X DELETE installation/token' "$T_TMP/timeline" | cut -d' ' -f1)"
+    if [[ -z "$first" ]] || (($(cat "$T_TMP/stop-at") + 3 < first)); then
+      _t_fail "$sig: the clean-up's first revocation came at ${first:-never}, not within 3s of the stop at $(cat "$T_TMP/stop-at")"
+    fi
+    assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3 control1-token4; NOT confirmed: none; nothing left undone" "$sig"
+  done
+}
+
+# Round 127 (owner): control_line's subshell ignores HUP, INT and TERM, yet never outlives its
+# deadline: a stop to the run (and to the subshell itself, as a terminal's would be) is acted on in
+# the run once the subshell has ended, and a run stopped outright (KILL) leaves it to end by its
+# deadline. Either way nothing is left: the run, alive 2s longer, has reaped it (a subshell ended but
+# not reaped would still answer kill -0). (INT can't be shown here: a background job starts with it
+# ignored, and such a signal can't be trapped.)
+test_control_lines_subshell_ends_by_its_deadline_and_is_reaped() {
+  local sig run writer helper start took
+  load
+  end_stand_in_run
+  for sig in TERM HUP KILL; do
+    : >"$T_TMP/run-out"
+    start="$(date +%s)"
+    (
+      trap 'echo "trap" >>"$T_TMP/run-out"' TERM HUP
+      exec 8< <(/bin/sleep 6)
+      echo "$!" >"$T_TMP/writer"
+      control_line 2
+      echo "returned [$CL_RC]" >>"$T_TMP/run-out"
+      /bin/sleep 2
+    ) >/dev/null 2>&1 &
+    run=$!
+    /bin/sleep 0.5
+    writer="$(cat "$T_TMP/writer")"
+    helper="$(pgrep -P "$run" | grep -vx "$writer")"
+    [[ "$helper" =~ ^[0-9]+$ ]] || _t_fail "$sig: control_line's subshell not found: [$helper]"
+    kill -"$sig" "$run"
+    [[ "$sig" == KILL ]] || kill -"$sig" "$helper"
+    while kill -0 "$helper" 2>/dev/null && (($(date +%s) - start < 6)); do /bin/sleep 0.1; done
+    took=$(($(date +%s) - start))
+    kill -0 "$helper" 2>/dev/null && _t_fail "$sig: control_line's subshell still running after ${took}s"
+    ((took <= 3)) || _t_fail "$sig: control_line's subshell ended after ${took}s, over its 2s"
+    wait "$run" 2>/dev/null
+    if [[ "$sig" != KILL ]]; then
+      assert_contains "$(cat "$T_TMP/run-out")" "trap" "$sig: the run's own trap"
+      assert_contains "$(cat "$T_TMP/run-out")" "returned [1]" "$sig: the read's timeout, the subshell not stopped (3: cut)"
+    fi
+    kill "$writer" 2>/dev/null
+  done
+}
+
 # Round 74 (SEC-2): an expired token gets HTTP 401 too. A revocation is confirmed only once GitHub
 # answered it as done and a read then got HTTP 401 at least a minute before the token's recorded
 # expiry; otherwise the token is NOT confirmed, with why, and the clean-up INCOMPLETE.

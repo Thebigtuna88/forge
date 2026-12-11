@@ -148,6 +148,8 @@ CONTROL_WRAP=""     # the wrapper whose unnamed pipe (fd 8) brings its status, a
 CONTROL_LINES=""    # what has come through that pipe after the process id
 CONTROL_PARTIAL=""  # set if a line came cut short
 CONTROL_KILLED=""   # set if it was stopped outright
+CONTROL_GONE=""     # set once its wrapper was found gone: the pipe is then read to its end (round 127)
+CL_RC="" CL_LINE="" # control_line's last read: its status (3: cut) and line (round 127)
 CONTROL_MINTED_AT=0 # MINTED as it started: its token is named <id>-token<this + 1>
 CONTROL_END_S=0     # its end, and when its watchdog tells it to stop, in the shell's SECONDS
 CONTROL_TOLD_AT_S=0
@@ -2276,10 +2278,11 @@ control_token() { # <command> — 0 if its command worked; its tokens are settle
 # The wrapper runs no program, only builtins, so it alone holds the pipe's write end; the run reads it
 # on fd 8, and every program the run starts while it is open has fd 8 closed.
 control_start() { # <command…>
-  local stop_in=$((CONTROL_SECS - REVOKE_SECS - CALL_SECS - 5)) line=""
+  local stop_in=$((CONTROL_SECS - REVOKE_SECS - CALL_SECS - 5)) line="" kids
   CONTROL_END=$(($(date +%s) + CONTROL_SECS - 5))
   CONTROL_END_S=$((SECONDS + CONTROL_SECS - 5)) CONTROL_TOLD_AT_S=$((SECONDS + stop_in))
   CONTROL_RC="" CONTROL_WATCH="" CONTROL_TOLD="" CONTROL_PID="" CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_KILLED=""
+  CONTROL_GONE=""
   CONTROL_MINTED_AT=$MINTED
   # shellcheck disable=SC2030 # the wrapper's own variables, in its subshell
   exec 8< <(
@@ -2298,11 +2301,21 @@ control_start() { # <command…>
     echo "CONTROL $CONTROL_NAME status $rc"
   )
   CONTROL_WRAP=$!
-  IFS= read -r -t 5 line <&8 || true
-  if [[ "$line" =~ ^CONTROL\ $CONTROL_NAME\ pid\ ([0-9]+)$ ]]; then
+  # The process id only from a whole line (round 127), and used only if it names the wrapper's one
+  # child, the control: a line that names another process is no result; once the control has ended
+  # (no child), none is used. Only a process id used here is ever told to stop or stopped.
+  control_line 5
+  line="$CL_LINE"
+  if [[ $CL_RC -eq 0 && "$line" =~ ^CONTROL\ $CONTROL_NAME\ pid\ ([0-9]+)$ ]]; then
     CONTROL_PID="${BASH_REMATCH[1]}"
   else
     CONTROL_LINES="$line"$'\n' CONTROL_PARTIAL=1
+    return 0
+  fi
+  kids="$(pgrep -P "$CONTROL_WRAP" 2>/dev/null 3>&- 8<&-)"
+  if [[ "$kids" != "$CONTROL_PID" ]]; then
+    [[ -z "$kids" ]] || CONTROL_PARTIAL=1
+    CONTROL_PID=""
     return 0
   fi
   # Told to stop (TERM) once its work has had its share; stopped outright (status 11) at its limit.
@@ -2347,32 +2360,72 @@ control_stop() { # <status> — a stop while a control runs: kept, and passed on
 # One read of the control's pipe, for at most a second; builtins only, no program (none may get fd 8).
 # bash 3.2's read gives the same status when nothing came within the second and at the pipe's end, so
 # the end is told otherwise: 1 once the status line has come, the wrapper is gone, or <cap> (in the
-# shell's SECONDS) has passed. A last line cut short (no newline) is kept, and marks it partial.
-control_read() { # <cap, in SECONDS>
+# shell's SECONDS) has passed. A last line cut short (no newline), or one not whole as control_line
+# got it back, is kept, and marks it partial. Once the wrapper is gone, what it wrote before it ended
+# (after a read that timed out, its status perhaps) is read to the pipe's end first (round 127):
+# nothing else writes to it, so those reads end at once. The clean-up, where stops are ignored, reads
+# for as long as its cap allows (<seconds>), so a line can't come as a read's time runs out (bash 3.2
+# drops what that read had taken) except at the cap.
+control_read() { # <cap, in SECONDS> [seconds: the read's own limit, 1 if none]
   local line="" rc=0
-  IFS= read -r -t 1 line <&8 || rc=$?
+  control_line "${2:-1}"
+  rc=$CL_RC line="$CL_LINE"
   if [[ $rc -eq 0 ]]; then
     CONTROL_LINES="$CONTROL_LINES$line"$'\n'
     [[ "$line" != "CONTROL $CONTROL_NAME status "* ]] || return 1
     return 0
   fi
-  if [[ -n "$line" ]]; then CONTROL_LINES="$CONTROL_LINES$line"$'\n' CONTROL_PARTIAL=1; fi
-  kill -0 "$CONTROL_WRAP" 2>/dev/null || return 1
+  if [[ $rc -eq 3 || -n "$line" ]]; then CONTROL_LINES="$CONTROL_LINES$line"$'\n' CONTROL_PARTIAL=1; fi
+  if ! kill -0 "$CONTROL_WRAP" 2>/dev/null; then
+    [[ -z "$CONTROL_GONE" ]] || return 1
+    CONTROL_GONE=1
+    return 0
+  fi
   [[ $SECONDS -lt $1 ]] || return 1
   return 0
+}
+
+# One line of the control's pipe, within <seconds> (round 127; evidence 292, 294): bash 3.2's read of
+# a pipe can drop the last byte of the line it returns when a trap runs during that read, so the line
+# is read in a subshell that ignores HUP, INT and TERM. No trap runs there; a stop is acted on in the
+# run once the subshell has ended, by its read's own limit whatever comes. The subshell sends back the
+# read's status, the line's byte count, the line and an end mark; anything that doesn't agree is a cut
+# line (status 3), its text unused. Builtins only: no program may get fd 8.
+control_line() { # <seconds> — sets CL_RC (the read's status; 3: cut) and CL_LINE
+  local LC_ALL=C got n
+  got="$(trap '' HUP INT TERM; control_line_read "$1")"
+  CL_RC=3 CL_LINE=""
+  [[ "$got" == *. ]] || return 0
+  got="${got%.}"
+  n="${got#*:}"
+  CL_LINE="${n#*:}"
+  n="${n%%:*}"
+  got="${got%%:*}"
+  if [[ "$got" =~ ^[0-9]+$ && "$n" =~ ^[0-9]+$ && ${#CL_LINE} -eq $n ]]; then
+    CL_RC="$got"
+  else
+    CL_LINE=""
+  fi
+}
+control_line_read() { # <seconds> — in control_line's subshell: <status>:<bytes>:<line>.
+  local r=0 l=""
+  IFS= read -r -t "$1" l <&8 || r=$?
+  printf '%s:%s:%s.' "$r" "${#l}" "$l"
 }
 
 # The control's end and its result: once it has ended, or (in the clean-up) by <cap> at the latest,
 # when it is stopped outright. The result is judged (control_judge) and said.
 control_end() { # [cap, in seconds since 1970]
   local id="$CONTROL_NAME" w cap
-  if [[ -n "$1" && -n "$CONTROL_PID" ]]; then
+  # Read as well with no process id while nothing has made it no result: a control that had already
+  # ended when control_start looked (round 127). Only a process id control_start used is stopped.
+  if [[ -n "$1" && ( -n "$CONTROL_PID" || -z "$CONTROL_PARTIAL" ) ]]; then
     cap=$((SECONDS + $1 - $(date +%s 3>&- 8<&-)))
-    while control_read "$cap"; do :; done
-    if [[ "$CONTROL_LINES" != *"CONTROL $id status "* ]] && kill -0 "$CONTROL_PID" 2>/dev/null; then
+    while control_read "$cap" $((cap - SECONDS > 1 ? cap - SECONDS : 1)); do :; done
+    if [[ -n "$CONTROL_PID" && "$CONTROL_LINES" != *"CONTROL $id status "* ]] && kill -0 "$CONTROL_PID" 2>/dev/null; then
       kill_tree "$CONTROL_PID"
       CONTROL_KILLED=1
-      while control_read $((SECONDS + 3)); do :; done
+      while control_read $((SECONDS + 3)) 3; do :; done
     fi
   fi
   if [[ -n "$CONTROL_WATCH" ]]; then
