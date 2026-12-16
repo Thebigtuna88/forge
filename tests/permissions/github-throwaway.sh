@@ -111,6 +111,9 @@ readonly CLONE_SECS=120   # the longest a git clone may take (round 75, C1)
 readonly REVOKE_SECS=90   # the clean-up's first share, for the tokens alone (round 72, SEC-1)
 readonly CLEANUP_SECS=180 # the longest the whole clean-up may take
 readonly CONTROL_SECS=240 # the longest a control (A9, E1) may run, its own token clean-up included
+readonly CONTROL_KILL_WAIT=8 # kept back from the clean-up's cap for a control's end after its KILL (round 127g, C1)
+readonly CONTROL_NOSTART=3   # a control's exit when its start fails before its command: never a result, as
+                             # every control_exit status is 64 to 127 (round 127g)
 readonly LIST_SECS=60     # no page of a baseline's list (or ruleset by id) is asked once this has passed (round 116)
 readonly PAGE_SIZE=100    # the entries asked for on each page of a list (GitHub's most)
 readonly PAGE_MAX=10      # the most pages with entries a baseline's list may have (1,000 entries), and then the empty one (rounds 116-117)
@@ -2321,8 +2324,9 @@ control_token() { # <command> — 0 if its command worked; its tokens are settle
 # its own traps are set (resume_signals), never lost to the default action. Before the gate it also
 # closes every other descriptor it inherited, whatever its number (close_inherited: the run's own, a
 # copy bash keeps of a redirected call's output, any its caller passed), then checks 0 is the gate and
-# 1 and 2 /dev/null (control_channels); if either fails it exits 125 having run nothing (round 127f,
-# owner). What it starts then gets only those three. No comment goes inside the substitutions: bash 3.2
+# 1 and 2 /dev/null (control_channels); if either fails, or its gate shuts with no line, it exits
+# CONTROL_NOSTART having run nothing (round 127f, owner), a status no control_exit gives, so never a
+# result (round 127g). What it starts then gets only those three. No comment goes inside the substitutions: bash 3.2
 # misreads a quote in one there.
 control_start() { # <command…>
   local stop_in=$((CONTROL_SECS - REVOKE_SECS - CALL_SECS - 5)) line=""
@@ -2341,9 +2345,9 @@ control_start() { # <command…>
     exec 6> >(
       exec >/dev/null 2>&1 3>&- 7>&- 8<&- 9>&-
       defer_signals
-      close_inherited || exit 125
-      control_channels || exit 125
-      IFS= read -r line || exit 125
+      close_inherited || exit "$CONTROL_NOSTART"
+      control_channels || exit "$CONTROL_NOSTART"
+      IFS= read -r line || exit "$CONTROL_NOSTART"
       exec </dev/null
       control_begin "$CONTROL_NAME"
       trap control_exit EXIT
@@ -2410,7 +2414,7 @@ control_ask() { # term | kill
 #   closed: if it can't be read, a close fails or one is still listed, the gate is never opened (failed
 #   descriptors);
 # - before it would open the gate (below), checks fd 6 is its write end, an unnamed pipe open write-only
-#   (failed gate if not, the gate closed with no line);
+#   (failed gate if not);
 # - ignores HUP, INT, TERM and PIPE, and writes one byte to a pipe of its own on CHLD: it never collects
 #   there;
 # - asks waitpid(control, WNOHANG): 0, its own child not yet ended; the control's number, ended, and
@@ -2418,8 +2422,11 @@ control_ask() { # term | kill
 #   already collected: lost, nothing signalled (EINTR: asked again);
 # - opens each request pipe by name, read-only, non-blocking and never through a link, and checks with
 #   fstat that it and the inherited end are both named pipes, the same one (device and inode), owned
-#   by its own user, mode 600; it then closes the inherited end. If either fails: failed request-pipe,
-#   and the gate is closed with no line, so the control exits 125 having run nothing;
+#   by its own user, mode 600; it then closes the inherited end. If either fails: failed request-pipe;
+# - if any of these failed (failed descriptors, gate or request-pipe): KILL to the control at once, only
+#   after the check above finds it its own child not yet ended, and before it closes its end of the gate
+#   (round 127g, SEC-1): the control ends at its gate whoever else still holds that gate's write end,
+#   without waiting for a deadline; its end is then waited for as after any KILL (below);
 # - says the control's number and opens the gate;
 # - then waits, a second at a time at most, for the control's end, a request (a pipe's end of file)
 #   or a deadline: TERM at <stop_in>, KILL at <kill_at>, each only after the check above found its own
@@ -2548,7 +2555,7 @@ sub gate {
 my $main = eval {
   hold("own");
   return 1 if check() != 0;
-  my ($g, $t, $k);
+  my ($g, $t, $k, $ok);
   if ($fdfail) {
     out("failed descriptors");
   } elsif (!($g = gate())) {
@@ -2560,10 +2567,12 @@ my $main = eval {
       %fh = (term => $t, kill => $k);
       out("pid $c");
       syswrite($g, "go\n");
+      $ok = 1;
     } else {
       out("failed request-pipe");
     }
   }
+  signal("KILL", "startup") unless $ok;
   if ($g) { close($g) } else { POSIX::close(6) }
   while (!$done) {
     my $now = now();
@@ -2642,7 +2651,7 @@ control_stop() { # <status> — a stop while a control runs: kept, and asked of 
 # One read of the control's pipe, for at most a second; builtins only, no program (none may get fd 8).
 # bash 3.2's read gives the same status when nothing came within the second and at the pipe's end, so
 # the end is told otherwise: 1 once the status line has come, the wrapper is gone, or <cap> (in the
-# shell's SECONDS) has passed. A last line cut short (no newline), or one not whole as control_line
+# shell's SECONDS) has passed, checked after every read, a line or not (round 127g, C1). A last line cut short (no newline), or one not whole as control_line
 # got it back, is kept, and marks it partial. Once the wrapper is gone, what it wrote before it ended
 # (after a read that timed out, its status perhaps) is read to the pipe's end first (round 127):
 # nothing else writes to it, so those reads end at once. The clean-up, where stops are ignored, reads
@@ -2655,6 +2664,8 @@ control_read() { # <cap, in SECONDS> [seconds: the read's own limit, 1 if none]
   if [[ $rc -eq 0 ]]; then
     CONTROL_LINES="$CONTROL_LINES$line"$'\n'
     [[ "$line" != "CONTROL $CONTROL_NAME status "* ]] || return 1
+    # Round 127g (C1): a line never extends the cap, however many come.
+    [[ $SECONDS -lt $1 ]] || return 1
     return 0
   fi
   if [[ $rc -eq 3 || -n "$line" ]]; then CONTROL_LINES="$CONTROL_LINES$line"$'\n' CONTROL_PARTIAL=1; fi
@@ -2696,18 +2707,34 @@ control_line_read() { # <seconds> — in control_line's subshell: <status>:<byte
   printf '%s:%s:%s.' "$r" "${#l}" "$l"
 }
 
+# The keeper's lines until its status, by <deadline> (the shell's SECONDS) at the latest (round 127g, C1).
+# SECONDS and read's limit are whole seconds and a read may start late in a second, so a read is started
+# only with two seconds left and given what is left less one: it ends before the deadline. control_read
+# checks the deadline after every line, so no line extends it.
+control_until() { # <deadline, in SECONDS>
+  while ((SECONDS + 1 < $1)) && control_read "$1" $(($1 - SECONDS - 1)); do :; done
+}
+
 # The control's end and its result: once it has ended, or (in the clean-up) by <cap> at the latest,
 # when its keeper is asked to stop it outright (round 127f: the run signals nothing). Its keeper's
 # lines are judged (control_judge) and said (control_notes). Closing the request pipes at the end asks
 # a keeper still there to stop it outright too: the run never leaves a control it no longer reads.
+# Round 127g (C1): the cap is one deadline, never moved by lines. CONTROL_KILL_WAIT of it is kept back for
+# the control's end after its KILL; that wait's own deadline is set once, at the request, within the cap.
+# No read is started that could end past either (control_until): the cap holds whatever the keeper writes.
 control_end() { # [cap, in seconds since 1970]
-  local id="$CONTROL_NAME" cap
+  local id="$CONTROL_NAME" cap s now kill_by
   if [[ -n "$1" && -n "$CONTROL_WRAP" ]]; then
-    cap=$((SECONDS + $1 - $(date +%s 3>&- 7>&- 8<&- 9>&-)))
-    while control_read "$cap" $((cap - SECONDS > 1 ? cap - SECONDS : 1)); do :; done
+    # SECONDS read before the date: a second turning between them makes the deadline earlier, never later.
+    s=$SECONDS
+    now=$(date +%s 3>&- 7>&- 8<&- 9>&-)
+    cap=$((s + $1 - now))
+    control_until $((cap - CONTROL_KILL_WAIT))
     if [[ "$CONTROL_LINES" != *"CONTROL $id status "* ]]; then
       control_ask kill
-      while control_read $((SECONDS + 3)) 3; do :; done
+      kill_by=$((SECONDS + CONTROL_KILL_WAIT))
+      ((kill_by <= cap)) || kill_by=$cap
+      control_until "$kill_by"
     fi
   fi
   exec 7>&- 8<&- 9>&-
@@ -2740,9 +2767,19 @@ control_notes() { # <id> — from CONTROL_LINES, CONTROL_ASKED, CONTROL_PID
       "CONTROL $id failed "*) say "note: $id's keeper failed (${l#"CONTROL $id failed "}): no result" ;;
     esac
   done
+  if [[ "$ended" == "exit $CONTROL_NOSTART" ]]; then say "note: $id failed its own start checks before its command ran (exit $CONTROL_NOSTART): no result"; fi
   if [[ "$sent" == *" term deadline"* ]]; then say "note: $id's work took longer than its share of its ${CONTROL_SECS}s: it was told to stop (TERM sent)"; fi
   if [[ "$sent" == *" term request"* ]]; then say "note: $id was told to stop as the run stopped (TERM sent)"; fi
-  if [[ "$sent" == *" kill "* && -n "$ended" && "$ended" != "signal 9" ]]; then
+  # Round 127g (SEC-1): a KILL at its keeper's failed start, before its gate opened: its command never ran.
+  if [[ "$sent" == *" kill startup"* ]]; then
+    if [[ "$ended" == "signal 9" ]]; then
+      say "note: $id was stopped outright at its start, before its command ran (KILL sent, its end by that signal)"
+    elif [[ -n "$ended" ]]; then
+      say "note: $id was sent KILL at its start; its end was not by that signal ($ended)"
+    else
+      say "note: $id was sent KILL at its start and did not report an end: it may still be running"
+    fi
+  elif [[ "$sent" == *" kill "* && -n "$ended" && "$ended" != "signal 9" ]]; then
     say "note: $id was sent KILL; its end was not by that signal ($ended)"
   elif [[ "$sent" == *" kill "* ]]; then
     if [[ "$ended" == "signal 9" ]]; then
@@ -2751,7 +2788,8 @@ control_notes() { # <id> — from CONTROL_LINES, CONTROL_ASKED, CONTROL_PID
       say "note: $id was sent KILL and did not report an end: it may still be running"
     fi
     say "note: what $id started is not stopped here: a GitHub request of its already started (a token's issue or revocation) may still reach GitHub after this clean-up, and its answer, which may hold a token, may be written to the work folder ${WORK:-(none)} (an open limit, not accepted)"
-  elif [[ -n "$CONTROL_PID" && -z "$ended$lost" ]]; then
+  elif [[ -n "$CONTROL_PID$CONTROL_WRAP" && -z "$ended$lost" ]]; then
+    # Round 127g: whenever it was started, its number confirmed or not.
     say "note: $id's keeper did not report its end: $id may still be running"
   fi
   for k in $CONTROL_ASKED; do
