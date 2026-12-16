@@ -157,6 +157,7 @@ CONTROL_TRACE=""    # tests only: a folder for the keeper's trace and hold point
 CL_RC="" CL_LINE="" # control_line's last read: its status (3: cut) and line (round 127)
 CONTROL_MINTED_AT=0 # MINTED as it started: its token is named <id>-token<this + 1>
 CONTROL_END_S=0     # its end, in the shell's SECONDS
+CONTROL_KILL_AT=0   # the clean-up's deadline for its control's end, before or after the KILL request (round 129)
 CONTROL_RC=""       # its exit status (control_exit's bits), as its keeper said it, once judged
 CONTROL_TOLD=""     # set once a stop has been passed on to it
 CONTROL_UNREC=""    # the requests it reports as possibly issued, never received
@@ -2436,7 +2437,8 @@ control_ask() { # term | kill
 #   hold them back. It writes at most a dozen short lines, so its writes never wait on the run.
 # - an error inside: failed internal, then KILL to the control if not yet collected.
 # Its lines: pid, asked, sent, stray (a count), ended, status (an exit code, or 128 + the signal),
-# lost, failed, unended; each "CONTROL <id> …".
+# lost, failed, unended; each "CONTROL <id> …". Its end and status are one write, checked; if that write
+# fails or is short, "failed write" follows on a line of its own (round 129).
 # Hold points (tests only: none without a trace folder): the keeper waits at a named point until the
 # test writes a byte to that point's pipe. A signal (the control's CHLD) doesn't end the wait: it is
 # resumed, the CHLD byte left for the loop; the wait never lasts beyond 30s ("unheld" in the trace).
@@ -2500,11 +2502,22 @@ sub strays {
   for my $k (sort keys %stray) { out("stray $k $stray{$k}") if $stray{$k} }
   %stray = ();
 }
+# Round 129 (review round 115, C1/SEC-1): the end and the status together, in one write, its result checked.
+# A write that fails or is short is followed by a line of its own (a newline first ends any part written),
+# so the run never takes part of the pair for the whole, and is told why.
+sub pair {
+  my ($end, $st) = @_;
+  my $both = "CONTROL $id ended $end\nCONTROL $id status $st\n";
+  my $n = syswrite(STDOUT, $both);
+  trace("pair ended $end, status $st: " . (defined $n ? $n : "failed") . " of " . length($both) . " bytes");
+  return if defined $n && $n == length($both);
+  syswrite(STDOUT, "\nCONTROL $id failed write\n");
+}
 sub ended {
   my $s = shift;
   strays();
-  if (WIFEXITED($s)) { out("ended exit " . WEXITSTATUS($s)); out("status " . WEXITSTATUS($s)) }
-  elsif (WIFSIGNALED($s)) { out("ended signal " . WTERMSIG($s)); out("status " . (128 + WTERMSIG($s))) }
+  if (WIFEXITED($s)) { pair("exit " . WEXITSTATUS($s), WEXITSTATUS($s)) }
+  elsif (WIFSIGNALED($s)) { pair("signal " . WTERMSIG($s), 128 + WTERMSIG($s)) }
   else { out("failed wait-status") }
 }
 sub check {
@@ -2718,6 +2731,15 @@ control_until() { # <deadline, in SECONDS>
   while ((SECONDS + 1 < $1)) && control_read "$1" $(($1 - SECONDS - 1)); do :; done
 }
 
+# The clean-up's two deadlines for its control's end, in the shell's SECONDS (round 129, review round 115's C2:
+# the reserve in one place, tested as such): the reads before the KILL request end CONTROL_KILL_WAIT before the
+# cap; the wait after the request ends CONTROL_KILL_WAIT after it, never past the cap. Each sets CONTROL_KILL_AT.
+control_kill_from() { CONTROL_KILL_AT=$(($1 - CONTROL_KILL_WAIT)); } # <cap>
+control_kill_by() { # <request> <cap>
+  CONTROL_KILL_AT=$(($1 + CONTROL_KILL_WAIT))
+  ((CONTROL_KILL_AT <= $2)) || CONTROL_KILL_AT=$2
+}
+
 # The control's end and its result: once it has ended, or (in the clean-up) by <cap> at the latest,
 # when its keeper is asked to stop it outright (round 127f: the run signals nothing). Its keeper's
 # lines are judged (control_judge) and said (control_notes). Closing the request pipes at the end asks
@@ -2726,18 +2748,18 @@ control_until() { # <deadline, in SECONDS>
 # the control's end after its KILL; that wait's own deadline is set once, at the request, within the cap.
 # No read is started that could end past either (control_until): the cap holds whatever the keeper writes.
 control_end() { # [cap, in seconds since 1970]
-  local id="$CONTROL_NAME" cap s now kill_by
+  local id="$CONTROL_NAME" cap s now
   if [[ -n "$1" && -n "$CONTROL_WRAP" ]]; then
     # SECONDS read before the date: a second turning between them makes the deadline earlier, never later.
     s=$SECONDS
     now=$(date +%s 3>&- 7>&- 8<&- 9>&-)
     cap=$((s + $1 - now))
-    control_until $((cap - CONTROL_KILL_WAIT))
+    control_kill_from "$cap"
+    control_until "$CONTROL_KILL_AT"
     if [[ "$CONTROL_LINES" != *"CONTROL $id status "* ]]; then
       control_ask kill
-      kill_by=$((SECONDS + CONTROL_KILL_WAIT))
-      ((kill_by <= cap)) || kill_by=$cap
-      control_until "$kill_by"
+      control_kill_by "$SECONDS" "$cap"
+      control_until "$CONTROL_KILL_AT"
     fi
   fi
   exec 7>&- 8<&- 9>&-
@@ -2825,13 +2847,13 @@ control_judge() { # <id> — from CONTROL_LINES, CONTROL_PARTIAL, CONTROL_MINTED
   done
   [[ "$l" =~ ^CONTROL\ $id\ status\ (0|[1-9][0-9]{0,2})$ && "$all" != *"CONTROL $id status "*$'\n'* ]] || return 0
   s="${BASH_REMATCH[1]}"
+  # Round 129 (review round 115's C1/SEC-1): its keeper's end line, the only one, just before its status and
+  # agreeing with it; a status alone is no result.
   [[ "$all" != *"CONTROL $id ended "*"CONTROL $id ended "* ]] || return 0
-  if [[ "$all" == *"CONTROL $id ended "* ]]; then
-    [[ "$prev" =~ ^CONTROL\ $id\ ended\ (exit|signal)\ (0|[1-9][0-9]{0,2})$ ]] || return 0
-    ended="${BASH_REMATCH[2]}"
-    [[ "${BASH_REMATCH[1]}" == exit ]] || ended=$((128 + ended))
-    [[ "$ended" == "$s" ]] || return 0
-  fi
+  [[ "$prev" =~ ^CONTROL\ $id\ ended\ (exit|signal)\ (0|[1-9][0-9]{0,2})$ ]] || return 0
+  ended="${BASH_REMATCH[2]}"
+  [[ "${BASH_REMATCH[1]}" == exit ]] || ended=$((128 + ended))
+  [[ "$ended" == "$s" ]] || return 0
   [[ $s -lt 128 && $((s & 64)) -ne 0 ]] || return 0
   [[ $((s & 16)) -ne 0 || $((s & 1)) -ne 0 ]] || return 0
   CONTROL_RC="$s"

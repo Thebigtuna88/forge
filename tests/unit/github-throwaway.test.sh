@@ -5821,15 +5821,28 @@ test_control_line_uses_only_what_comes_back_whole() {
 
 # Round 127 (owner): a status line cut on its way back from control_line's subshell is no result:
 # the control stays pending, its tokens NOT confirmed.
+# Round 129 (owner, review round 115's C1/SEC-1): the keeper's end line comes first (read once; the status
+# after it); a status alone, whole, is no result too, though nothing was cut.
 test_a_status_line_cut_on_its_way_back_is_no_result() {
-  local case name sent want
+  local case name first sent want partial
   load
   end_stand_in_run
-  for case in "whole|0:26:CONTROL control1 status 81.|yes" \
-    "a byte short|0:26:CONTROL control1 status 8.|none" \
-    "its end mark lost|0:26:CONTROL control1 status 81|none"; do
-    IFS='|' read -r name sent want <<<"$case"
-    control_line_read() { printf '%s' "$sent"; }
+  for case in "whole|0:30:CONTROL control1 ended exit 81.|0:26:CONTROL control1 status 81.|yes|" \
+    "a byte short|0:30:CONTROL control1 ended exit 81.|0:26:CONTROL control1 status 8.|none|1" \
+    "its end mark lost|0:30:CONTROL control1 ended exit 81.|0:26:CONTROL control1 status 81|none|1" \
+    "its end line a byte short (round 129)|0:30:CONTROL control1 ended exit 8.|0:26:CONTROL control1 status 81.|none|1" \
+    "its status alone, whole (round 129)||0:26:CONTROL control1 status 81.|none|"; do
+    IFS='|' read -r name first sent want partial <<<"$case"
+    rm -f "$T_TMP/first-read"
+    # In control_line's subshell: what it has read is kept in a file.
+    control_line_read() {
+      if [[ -n "$first" && ! -e "$T_TMP/first-read" ]]; then
+        : >"$T_TMP/first-read"
+        printf '%s' "$first"
+      else
+        printf '%s' "$sent"
+      fi
+    }
     CONTROL_NAME=control1 CONTROL_MINTED_AT=3 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED=""
     CONTROL_UNREC="" UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_WRAP=""
     while control_read $((SECONDS + 3)); do :; done
@@ -5837,7 +5850,7 @@ test_a_status_line_cut_on_its_way_back_is_no_result() {
     if [[ "$want" == yes ]]; then
       assert_eq "$CONTROL_CONFIRMED|$CONTROL_PARTIAL" " control1-token4|" "$name"
     else
-      assert_eq "$CONTROL_CONFIRMED|$CONTROL_UNCONFIRMED|$CONTROL_PARTIAL" "||1" "$name: no result"
+      assert_eq "$CONTROL_CONFIRMED|$CONTROL_UNCONFIRMED|$CONTROL_PENDING|$CONTROL_PARTIAL" "|| control1|$partial" "$name: no result"
     fi
   done
 }
@@ -5849,7 +5862,7 @@ test_a_status_written_as_a_read_times_out_is_still_read() {
   local reads=0
   load
   end_stand_in_run
-  exec 8< <(printf 'CONTROL control1 status 81\n')
+  exec 8< <(printf 'CONTROL control1 ended exit 81\nCONTROL control1 status 81\n')
   CONTROL_WRAP=$!
   while kill -0 "$CONTROL_WRAP" 2>/dev/null; do /bin/sleep 0.1; done
   eval "real_$(declare -f control_line)"
@@ -6923,6 +6936,106 @@ test_a_lost_control_may_still_be_running() {
   assert_contains "$out" "control1 ended without reporting on its tokens: any it holds is NOT confirmed revoked"
   assert_contains "$out" "CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): none; NOT confirmed: control1 (no result);"
   assert_not_contains "$out" "stopped"
+}
+
+# Round 129 (owner, review round 115's C1/SEC-1): the keeper writes its control's end and status together, in
+# one write, and checks what it wrote. Here a real keeper and a control that ends at once (status 80), in a
+# copy whose keeper writes the whole pair, only part of it, or nothing, its note of that sent or lost too. The
+# copy must hold <text> (its change made). Anything but the whole pair: no result, the control pending, NOT
+# confirmed, the clean-up INCOMPLETE.
+keeper_pair() { # <text> [short_copy -e …]
+  local text="$1"
+  shift
+  ok_cmd() { return 0; }
+  short_copy "$@"
+  grep -qF -- "$text" "$T_TMP/github-throwaway-short.sh" || _t_fail "the copy's keeper has no [$text]"
+  keeper_trace
+  control_start ok_cmd
+  keeper_read 10
+  control_end "" >"$T_TMP/out"
+  cleanup_summary >>"$T_TMP/out" || true
+}
+pair_no_result() { # <case name>
+  local out
+  out="$(cat "$T_TMP/out")"
+  assert_eq "$CONTROL_RC" "" "$1: a result"
+  assert_eq "$CONTROL_PENDING" " control1" "$1: the controls pending"
+  assert_contains "$out" "control1 ended without reporting on its tokens: any it holds is NOT confirmed revoked" "$1"
+  assert_contains "$out" "CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): none; NOT confirmed: control1 (no result);" "$1"
+}
+# shellcheck disable=SC2016 # the keeper's own perl text
+test_a_keepers_end_and_status_come_whole_in_one_checked_write() {
+  keeper_pair 'my $n = syswrite(STDOUT, $both);'
+  assert_eq "$CONTROL_LINES|$CONTROL_RC" "CONTROL control1 ended exit 80"$'\n'"CONTROL control1 status 80"$'\n'"|80" "the whole pair, its result"
+  assert_contains "$(cat "$CONTROL_TRACE/trace")" "pair ended exit 80, status 80: 58 of 58 bytes" "the keeper's check of its write"
+}
+# shellcheck disable=SC2016 # the keeper's own perl text
+test_a_keepers_pair_cut_in_its_status_is_no_result() {
+  keeper_pair 'syswrite(STDOUT, substr($both, 0, 40))' -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = syswrite(STDOUT, substr($both, 0, 40));#'
+  assert_contains "$(cat "$CONTROL_TRACE/trace")" "pair ended exit 80, status 80: 40 of 58 bytes" "cut in its status"
+  assert_eq "$CONTROL_LINES" "$(printf 'CONTROL control1 %s\n' 'ended exit 80')"$'\n'"CONTROL c"$'\n'"CONTROL control1 failed write"$'\n' "cut in its status: the keeper's lines"
+  assert_contains "$(cat "$T_TMP/out")" "control1's keeper failed (write): no result" "cut in its status"
+  pair_no_result "cut in its status"
+}
+# shellcheck disable=SC2016 # the keeper's own perl text
+test_a_keepers_pair_cut_in_its_end_is_no_result() {
+  keeper_pair 'syswrite(STDOUT, substr($both, 0, 12))' -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = syswrite(STDOUT, substr($both, 0, 12));#'
+  assert_eq "$CONTROL_LINES" "CONTROL cont"$'\n'"CONTROL control1 failed write"$'\n' "cut in its end: the keeper's lines"
+  assert_contains "$(cat "$T_TMP/out")" "control1 may still be running" "cut in its end: no end seen"
+  pair_no_result "cut in its end"
+}
+# shellcheck disable=SC2016 # the keeper's own perl text
+test_a_keepers_failed_pair_write_is_no_result() {
+  keeper_pair 'my $n = undef;' -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = undef;#'
+  assert_contains "$(cat "$CONTROL_TRACE/trace")" "pair ended exit 80, status 80: failed of 58 bytes" "its write failed"
+  assert_eq "$CONTROL_LINES" ""$'\n'"CONTROL control1 failed write"$'\n' "its write failed: the keeper's lines"
+  assert_contains "$(cat "$T_TMP/out")" "control1's keeper failed (write): no result" "its write failed"
+  assert_contains "$(cat "$T_TMP/out")" "control1 may still be running" "its write failed: no end seen"
+  pair_no_result "its write failed"
+}
+# shellcheck disable=SC2016 # the keeper's own perl text
+test_a_keepers_cut_pair_with_its_note_lost_is_no_result() {
+  keeper_pair 'syswrite(STDOUT, substr($both, 0, 40))' -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = syswrite(STDOUT, substr($both, 0, 40));#' \
+    -e 's#syswrite(STDOUT, "\\nCONTROL \$id failed write\\n")#0#'
+  assert_eq "$CONTROL_PARTIAL" 1 "cut, its note lost: the last line marked cut"
+  assert_not_contains "$(cat "$T_TMP/out")" "failed (write)" "cut, its note lost"
+  pair_no_result "cut, its note lost"
+}
+# shellcheck disable=SC2016 # the keeper's own perl text
+test_a_keepers_failed_pair_write_with_its_note_lost_is_no_result() {
+  keeper_pair 'my $n = undef;' -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = undef;#' \
+    -e 's#syswrite(STDOUT, "\\nCONTROL \$id failed write\\n")#0#'
+  assert_not_contains "$CONTROL_LINES" "ended" "nothing written: the keeper's lines"
+  assert_contains "$(cat "$T_TMP/out")" "control1's keeper did not report its end: control1 may still be running" "nothing written"
+  pair_no_result "nothing written"
+}
+
+# Round 129 (owner, review round 115's C2): the reserve is 8 seconds in the calculation itself, not only in
+# timings. The reads before the KILL request end CONTROL_KILL_WAIT before the cap (control_kill_from); the
+# wait after it ends CONTROL_KILL_WAIT after the request, never past the cap (control_kill_by); control_end
+# uses the two, in that order, around its request, and no other sum of its own.
+# shellcheck disable=SC2016 # control_end's own text
+test_the_kill_reserve_is_eight_seconds() {
+  local case cap req want body rest p
+  load
+  end_stand_in_run
+  assert_eq "${CONTROL_KILL_WAIT:-unset}" 8 "CONTROL_KILL_WAIT"
+  for case in "1020||1012" "990||982" "1020|1000|1008" "1020|1011|1019" "1020|1012|1020" "1020|1015|1020" "990|995|990"; do
+    IFS='|' read -r cap req want <<<"$case"
+    CONTROL_KILL_AT=""
+    if [[ -z "$req" ]]; then control_kill_from "$cap"; else control_kill_by "$req" "$cap"; fi
+    assert_eq "$CONTROL_KILL_AT" "$want" "cap $cap, request ${req:-not yet}"
+  done
+  body="$(declare -f control_end)"
+  rest="$body"
+  for p in 'control_kill_from "$cap"' 'control_until "$CONTROL_KILL_AT"' 'control_ask kill' 'control_kill_by "$SECONDS" "$cap"' 'control_until "$CONTROL_KILL_AT"'; do
+    if [[ "$rest" != *"$p"* ]]; then
+      _t_fail "control_end: [$p] not there, or not in its order"
+      break
+    fi
+    rest="${rest#*"$p"}"
+  done
+  assert_not_contains "$body" "CONTROL_KILL_WAIT" "control_end's own sum"
 }
 
 # Round 127g (owner, SEC-1): the KILL sent is told apart from the control's end. In a copy whose keeper's
@@ -8946,14 +9059,29 @@ test_a_controls_decision_comes_only_from_its_wrappers_status_line() {
   local case name lines partial want
   load
   end_stand_in_run
-  for case in "clean, one token%CONTROL control1 status 81%%yes:control1-token4" \
-    "clean, its command failed%CONTROL control1 status 113%%yes:control1-token4" \
-    "one token not confirmed%CONTROL control1 status 65%%no:control1-token4" \
-    "a request with no answer in time%CONTROL control1 status 69%%stop" \
-    "a token possibly never received%CONTROL control1 status 73%%unrec" \
-    "a write of unknown outcome%CONTROL control1 status 82%%write" \
-    "its token not confirmed, yet no token%CONTROL control1 status 64%%none" \
-    "a cut line%CONTROL control1 status 81%1%none" \
+  # Round 129 (owner, review round 115's C1/SEC-1): a result needs its keeper's whole end line just before its
+  # status, agreeing with it; a status alone, or any other shape, is none.
+  for case in "clean, one token%CONTROL control1 ended exit 81|CONTROL control1 status 81%%yes:control1-token4" \
+    "clean, its command failed%CONTROL control1 ended exit 113|CONTROL control1 status 113%%yes:control1-token4" \
+    "one token not confirmed%CONTROL control1 ended exit 65|CONTROL control1 status 65%%no:control1-token4" \
+    "a request with no answer in time%CONTROL control1 ended exit 69|CONTROL control1 status 69%%stop" \
+    "a token possibly never received%CONTROL control1 ended exit 73|CONTROL control1 status 73%%unrec" \
+    "a write of unknown outcome%CONTROL control1 ended exit 82|CONTROL control1 status 82%%write" \
+    "its token not confirmed, yet no token%CONTROL control1 ended exit 64|CONTROL control1 status 64%%none" \
+    "a cut line%CONTROL control1 ended exit 81|CONTROL control1 status 81%1%none" \
+    "a status with no end line (round 129)%CONTROL control1 status 81%%none" \
+    "a status with no end line, its command failed (round 129)%CONTROL control1 status 113%%none" \
+    "its end with no status (round 129)%CONTROL control1 ended exit 81%%none" \
+    "its status, then its end (round 129)%CONTROL control1 status 81|CONTROL control1 ended exit 81%%none" \
+    "its end, then two status lines (round 129)%CONTROL control1 ended exit 81|CONTROL control1 status 81|CONTROL control1 status 81%%none" \
+    "two whole pairs (round 129)%CONTROL control1 ended exit 81|CONTROL control1 status 81|CONTROL control1 ended exit 81|CONTROL control1 status 81%%none" \
+    "another control's end, then its status (round 129)%CONTROL control2 ended exit 81|CONTROL control1 status 81%%none" \
+    "its end, then another control's status (round 129)%CONTROL control1 ended exit 81|CONTROL control2 status 81%%none" \
+    "an end by signal 9, its status (round 129)%CONTROL control1 ended signal 9|CONTROL control1 status 137%%none" \
+    "its end cut short, then its status (round 129)%CONTROL control1 ended ex|CONTROL control1 status 81%%none" \
+    "its end, then a cut status (round 129)%CONTROL control1 ended exit 81|CONTROL control1 stat%%none" \
+    "its pair, then its keeper's failed write (round 129)%CONTROL control1 ended exit 81|CONTROL control1 status 81|CONTROL control1 failed write%%none" \
+    "part of its pair, then its keeper's failed write (round 129)%CONTROL control1 ended exit 81|CONTROL c|CONTROL control1 failed write%%none" \
     "a line before the status%CONTROL control1 token4 confirmed|CONTROL control1 status 81%%none" \
     "a status without the marker%CONTROL control1 status 17%%none" \
     "a signal's status%CONTROL control1 status 137%%none" \

@@ -3,7 +3,8 @@
 - **Date:** 2026-12-16
 - **Decided by:** owner (Thebigtuna88), after review-lens round 114
 - **Status:** accepted as a known limit, in the scope below only; answers review-lens round 114's code C1 =
-  security SEC-1 for that scope
+  security SEC-1 for that scope. Wording corrected after review-lens round 115's security SEC-2 (a KILL
+  requested is not an end seen); the accepted trade-off is unchanged.
 - **Owner's words:** "Keep the 8-second reserve. I explicitly accept the conservative loss of a late result for
   this stage 1 sequence: cleanup remains INCOMPLETE and tokens NOT confirmed."
 
@@ -11,18 +12,26 @@
 
 The clean-up gives a control it found running until the clean-up's cap to report
 (`tests/permissions/github-throwaway.sh`, control_end). Since round 127g, CONTROL_KILL_WAIT (8 s) of that cap is
-kept for the control's end after its KILL, so the KILL is asked about 8 s before the cap instead of at it. The
-post-KILL wait stays inside the cap: nothing is added to the accepted bound.
+kept for the control's end after the KILL request, so that request is made about 8 s before the cap instead of
+at it. The wait after the request stays inside the cap: nothing is added to the accepted bound.
 
-A control that would have reported inside those last 8 s is stopped outright instead, and its report is lost.
-The run then says so: no result, the control's token NOT confirmed revoked, the clean-up INCOMPLETE. It is never
-reported as confirmed. Such a token may work until it expires, within an hour of its issue.
+The run only requests the KILL, from the control's keeper. It does not end the control itself, and the request
+does not confirm that the control ended: its keeper may send the KILL late or not at all, and the control's end
+may never be seen. A report can still arrive during the bounded wait after the request, and is then judged as
+any other.
+
+What is accepted: a control that would have reported within those last 8 s may lose its report, because the
+KILL request came first. When no whole report arrives by the cap, the run says so: no result, the control's
+token NOT confirmed revoked, the clean-up INCOMPLETE, and, if its end was not seen, that it may still be running.
+It is never reported as confirmed. Such a token may work until it expires, within an hour of its issue.
 
 ## What is shown, and what is not
 
 Tests (round 128) show each side of the boundary with a stand-in keeper and a cap 14 s ahead: a report due 2 s
-in is the result (CLEANUP DONE); a report due 10 s in, inside the cap but after the KILL is asked, is lost
+in is the result (CLEANUP DONE); a report due 10 s in, inside the cap but after the KILL request, is lost
 (CLEANUP INCOMPLETE, NOT confirmed). Against acf6d0f's script, which had no reserve, the second report is read.
+A test without timing (round 129) pins the calculation: CONTROL_KILL_WAIT is 8; the reads before the request
+end 8 s before the cap; the wait after it ends 8 s after the request, never past the cap.
 
 Not shown: when real controls finish. Two timings in tests are no proof that every control reports before the
 reserve begins. SECONDS and read's limit are whole seconds, so the boundary is about 8 s, not exact.
