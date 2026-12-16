@@ -5823,32 +5823,46 @@ test_control_line_uses_only_what_comes_back_whole() {
 # the control stays pending, its tokens NOT confirmed.
 # Round 129 (owner, review round 115's C1/SEC-1): the keeper's end line comes first (read once; the status
 # after it); a status alone, whole, is no result too, though nothing was cut.
+# Round 130 (owner, review round 116's C1/SEC-1): the pipe is read on after the status, to its end: anything after
+# a whole pair (another status, another control's line, a keeper's note) is no result, and so is a pipe whose
+# end is not reached by the cap (its writer still there: "open"). The reads are served in order, then the
+# pipe's end (status 1, nothing).
 test_a_status_line_cut_on_its_way_back_is_no_result() {
-  local case name first sent want partial
+  local case name reads want partial wrap cap
   load
   end_stand_in_run
-  for case in "whole|0:30:CONTROL control1 ended exit 81.|0:26:CONTROL control1 status 81.|yes|" \
-    "a byte short|0:30:CONTROL control1 ended exit 81.|0:26:CONTROL control1 status 8.|none|1" \
-    "its end mark lost|0:30:CONTROL control1 ended exit 81.|0:26:CONTROL control1 status 81|none|1" \
-    "its end line a byte short (round 129)|0:30:CONTROL control1 ended exit 8.|0:26:CONTROL control1 status 81.|none|1" \
-    "its status alone, whole (round 129)||0:26:CONTROL control1 status 81.|none|"; do
-    IFS='|' read -r name first sent want partial <<<"$case"
-    rm -f "$T_TMP/first-read"
-    # In control_line's subshell: what it has read is kept in a file.
+  for case in "whole|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 81.|yes||" \
+    "a byte short|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 8.|none|1|" \
+    "its end mark lost|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 81|none|1|" \
+    "its end line a byte short (round 129)|0:30:CONTROL control1 ended exit 8.;0:26:CONTROL control1 status 81.|none|1|" \
+    "its status alone, whole (round 129)|0:26:CONTROL control1 status 81.|none||" \
+    "its pair, then another status (round 130)|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 81.;0:26:CONTROL control1 status 81.|none||" \
+    "its pair, then another control's line (round 130)|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 81.;0:26:CONTROL control2 status 81.|none||" \
+    "its pair, then its keeper's note (round 130)|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 81.;0:29:CONTROL control1 failed write.|none||" \
+    "its pair, its pipe's end not reached by the cap (round 130)|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 81.|none||open"; do
+    IFS='|' read -r name reads want partial wrap <<<"$case"
+    printf '%s\n' "$reads" | tr ';' '\n' >"$T_TMP/reads"
+    rm -f "$T_TMP/reads-n"
+    # In control_line's subshell: how many reads it has served is kept in a file.
     control_line_read() {
-      if [[ -n "$first" && ! -e "$T_TMP/first-read" ]]; then
-        : >"$T_TMP/first-read"
-        printf '%s' "$first"
-      else
-        printf '%s' "$sent"
-      fi
+      local n=0 r
+      [[ ! -e "$T_TMP/reads-n" ]] || n="$(cat "$T_TMP/reads-n")"
+      echo $((n + 1)) >"$T_TMP/reads-n"
+      r="$(sed -n "$((n + 1))p" "$T_TMP/reads")"
+      if [[ -n "$r" ]]; then printf '%s' "$r"; return 0; fi
+      [[ "$wrap" != open ]] || /bin/sleep 0.2
+      printf '1:0:.'
     }
     CONTROL_NAME=control1 CONTROL_MINTED_AT=3 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED=""
     CONTROL_UNREC="" UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_WRAP=""
-    while control_read $((SECONDS + 3)); do :; done
+    CONTROL_GONE="" CONTROL_EOF=""
+    # Its writer gone (no number), or still there (this shell's own).
+    [[ "$wrap" != open ]] || CONTROL_WRAP=$$
+    cap=$((SECONDS + 3))
+    while control_read "$cap"; do :; done
     control_judge control1 >/dev/null
     if [[ "$want" == yes ]]; then
-      assert_eq "$CONTROL_CONFIRMED|$CONTROL_PARTIAL" " control1-token4|" "$name"
+      assert_eq "$CONTROL_CONFIRMED|$CONTROL_PARTIAL|$CONTROL_EOF" " control1-token4||1" "$name: the result, cut, its end read"
     else
       assert_eq "$CONTROL_CONFIRMED|$CONTROL_UNCONFIRMED|$CONTROL_PENDING|$CONTROL_PARTIAL" "|| control1|$partial" "$name: no result"
     fi
@@ -6940,17 +6954,22 @@ test_a_lost_control_may_still_be_running() {
 
 # Round 129 (owner, review round 115's C1/SEC-1): the keeper writes its control's end and status together, in
 # one write, and checks what it wrote. Here a real keeper and a control that ends at once (status 80), in a
-# copy whose keeper writes the whole pair, only part of it, or nothing, its note of that sent or lost too. The
-# copy must hold <text> (its change made). Anything but the whole pair: no result, the control pending, NOT
-# confirmed, the clean-up INCOMPLETE.
+# copy whose keeper writes the whole pair, only part of it, or nothing. The copy must hold <text> (its change
+# made). Anything but the whole pair: no result, the control pending, NOT confirmed, the clean-up INCOMPLETE.
 keeper_pair() { # <text> [short_copy -e …]
   local text="$1"
   shift
   ok_cmd() { return 0; }
   short_copy "$@"
   grep -qF -- "$text" "$T_TMP/github-throwaway-short.sh" || _t_fail "the copy's keeper has no [$text]"
+  keeper_pair_run
+}
+# Round 130 (owner, review round 116's C1/SEC-1): one control, its keeper's own errors (fd 2) kept apart from its
+# pipe, in $T_TMP/keeper-err.
+keeper_pair_run() {
   keeper_trace
-  control_start ok_cmd
+  [[ -z "${T_CUT:-}" ]] || echo "$T_CUT" >"$CONTROL_TRACE/cut"
+  control_start ok_cmd 2>"$T_TMP/keeper-err"
   keeper_read 10
   control_end "" >"$T_TMP/out"
   cleanup_summary >>"$T_TMP/out" || true
@@ -6967,56 +6986,70 @@ pair_no_result() { # <case name>
 test_a_keepers_end_and_status_come_whole_in_one_checked_write() {
   keeper_pair 'my $n = syswrite(STDOUT, $both);'
   assert_eq "$CONTROL_LINES|$CONTROL_RC" "CONTROL control1 ended exit 80"$'\n'"CONTROL control1 status 80"$'\n'"|80" "the whole pair, its result"
+  assert_eq "${CONTROL_EOF:-}" 1 "the whole pair: its pipe read to its end"
+  assert_eq "$(cat "$T_TMP/keeper-err")" "" "the whole pair: the keeper's errors"
   assert_contains "$(cat "$CONTROL_TRACE/trace")" "pair ended exit 80, status 80: 58 of 58 bytes" "the keeper's check of its write"
 }
-# shellcheck disable=SC2016 # the keeper's own perl text
-test_a_keepers_pair_cut_in_its_status_is_no_result() {
-  keeper_pair 'syswrite(STDOUT, substr($both, 0, 40))' -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = syswrite(STDOUT, substr($both, 0, 40));#'
-  assert_contains "$(cat "$CONTROL_TRACE/trace")" "pair ended exit 80, status 80: 40 of 58 bytes" "cut in its status"
-  assert_eq "$CONTROL_LINES" "$(printf 'CONTROL control1 %s\n' 'ended exit 80')"$'\n'"CONTROL c"$'\n'"CONTROL control1 failed write"$'\n' "cut in its status: the keeper's lines"
-  assert_contains "$(cat "$T_TMP/out")" "control1's keeper failed (write): no result" "cut in its status"
-  pair_no_result "cut in its status"
-}
-# shellcheck disable=SC2016 # the keeper's own perl text
-test_a_keepers_pair_cut_in_its_end_is_no_result() {
-  keeper_pair 'syswrite(STDOUT, substr($both, 0, 12))' -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = syswrite(STDOUT, substr($both, 0, 12));#'
-  assert_eq "$CONTROL_LINES" "CONTROL cont"$'\n'"CONTROL control1 failed write"$'\n' "cut in its end: the keeper's lines"
-  assert_contains "$(cat "$T_TMP/out")" "control1 may still be running" "cut in its end: no end seen"
-  pair_no_result "cut in its end"
-}
+# Round 130 (owner, review round 116's C1/SEC-1): a write that fails is said on the keeper's own fd 2, never on its
+# pipe: nothing there; no end seen.
 # shellcheck disable=SC2016 # the keeper's own perl text
 test_a_keepers_failed_pair_write_is_no_result() {
   keeper_pair 'my $n = undef;' -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = undef;#'
   assert_contains "$(cat "$CONTROL_TRACE/trace")" "pair ended exit 80, status 80: failed of 58 bytes" "its write failed"
-  assert_eq "$CONTROL_LINES" ""$'\n'"CONTROL control1 failed write"$'\n' "its write failed: the keeper's lines"
-  assert_contains "$(cat "$T_TMP/out")" "control1's keeper failed (write): no result" "its write failed"
-  assert_contains "$(cat "$T_TMP/out")" "control1 may still be running" "its write failed: no end seen"
+  assert_eq "$CONTROL_LINES|${CONTROL_EOF:-}" "|1" "its write failed: nothing on the pipe, its end read"
+  assert_contains "$(cat "$T_TMP/keeper-err")" "keeper control1: its end and status not written whole (failed of 58 bytes): no result" "its write failed: said on fd 2"
+  assert_contains "$(cat "$T_TMP/out")" "control1's keeper did not report its end: control1 may still be running" "its write failed: no end seen"
   pair_no_result "its write failed"
 }
+# Round 130 (owner, review round 116's C1/SEC-1): the pair cut at every byte, a real keeper each time, in a copy
+# whose keeper writes as many bytes of its pair as its trace folder's "cut" says. Each cut: no result (the
+# control pending, NOT confirmed, the clean-up INCOMPLETE); the lines read are what was written, the last one
+# marked cut unless the cut fell at a line's end; "may still be running" unless its end line came whole; the
+# shortfall said on the keeper's fd 2, nothing after it on the pipe. The whole pair, last, is the result.
 # shellcheck disable=SC2016 # the keeper's own perl text
-test_a_keepers_cut_pair_with_its_note_lost_is_no_result() {
-  keeper_pair 'syswrite(STDOUT, substr($both, 0, 40))' -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = syswrite(STDOUT, substr($both, 0, 40));#' \
-    -e 's#syswrite(STDOUT, "\\nCONTROL \$id failed write\\n")#0#'
-  assert_eq "$CONTROL_PARTIAL" 1 "cut, its note lost: the last line marked cut"
-  assert_not_contains "$(cat "$T_TMP/out")" "failed (write)" "cut, its note lost"
-  pair_no_result "cut, its note lost"
-}
-# shellcheck disable=SC2016 # the keeper's own perl text
-test_a_keepers_failed_pair_write_with_its_note_lost_is_no_result() {
-  keeper_pair 'my $n = undef;' -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = undef;#' \
-    -e 's#syswrite(STDOUT, "\\nCONTROL \$id failed write\\n")#0#'
-  assert_not_contains "$CONTROL_LINES" "ended" "nothing written: the keeper's lines"
-  assert_contains "$(cat "$T_TMP/out")" "control1's keeper did not report its end: control1 may still be running" "nothing written"
-  pair_no_result "nothing written"
+test_a_keepers_pair_cut_at_every_byte_is_no_result() {
+  local both end k part want p out
+  end="CONTROL control1 ended exit 80"$'\n'
+  both="$end""CONTROL control1 status 80"$'\n'
+  ok_cmd() { return 0; }
+  short_copy -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = syswrite(STDOUT, $both, do { open(my $cf, "<", "$trace/cut") or die "cut: $!"; my $v = <$cf>; chomp $v; $v });#'
+  grep -qF -- 'syswrite(STDOUT, $both, do {' "$T_TMP/github-throwaway-short.sh" || _t_fail "the copy's keeper writes no cut"
+  for ((k = 0; k <= ${#both}; k++)); do
+    T_CUT=$k
+    keeper_pair_run
+    out="$(cat "$T_TMP/out")"
+    part="${both:0:k}"
+    want="$part" p=""
+    if [[ -n "$part" && "$part" != *$'\n' ]]; then want="$part"$'\n' p=1; fi
+    assert_eq "$CONTROL_LINES" "$want" "cut at $k: the lines read"
+    assert_eq "${CONTROL_EOF:-}" 1 "cut at $k: its pipe read to its end"
+    if ((k == ${#both})); then
+      assert_eq "$CONTROL_RC" 80 "the whole pair: its result"
+      assert_eq "$(cat "$T_TMP/keeper-err")" "" "the whole pair: the keeper's errors"
+      continue
+    fi
+    assert_eq "$CONTROL_RC|$CONTROL_PENDING|$CONTROL_PARTIAL" "| control1|$p" "cut at $k: a result, the controls pending, the last line marked cut"
+    assert_contains "$out" "CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): none; NOT confirmed: control1 (no result);" "cut at $k"
+    if ((k >= ${#end})); then
+      assert_not_contains "$out" "may still be running" "cut at $k: its end line whole"
+    else
+      assert_contains "$out" "control1's keeper did not report its end: control1 may still be running" "cut at $k: no whole end line"
+    fi
+    assert_contains "$(cat "$T_TMP/keeper-err")" "keeper control1: its end and status not written whole ($k of 58 bytes): no result" "cut at $k: said on fd 2"
+  done
+  T_CUT=""
 }
 
 # Round 129 (owner, review round 115's C2): the reserve is 8 seconds in the calculation itself, not only in
 # timings. The reads before the KILL request end CONTROL_KILL_WAIT before the cap (control_kill_from); the
-# wait after it ends CONTROL_KILL_WAIT after the request, never past the cap (control_kill_by); control_end
-# uses the two, in that order, around its request, and no other sum of its own.
-# shellcheck disable=SC2016 # control_end's own text
+# wait after it ends CONTROL_KILL_WAIT after the request, never past the cap (control_kill_by).
+# Round 130 (owner, review round 116's C3/SEC-4): control_end itself, run with stand-ins for the clock (its
+# SECONDS, read through control_clock: a list of readings), the date (5000), its waits (control_until: the
+# deadline each is given, the pipe's end read in the one numbered <eof>, 0 none), its request and any other
+# read. Everything they are asked is recorded in order and must be exactly what the reserve gives: no other
+# wait, read, request or deadline. The clean-up's cap is <date> - 5000 + the first reading.
 test_the_kill_reserve_is_eight_seconds() {
-  local case cap req want body rest p
+  local case cap req want name date clocks eof got
   load
   end_stand_in_run
   assert_eq "${CONTROL_KILL_WAIT:-unset}" 8 "CONTROL_KILL_WAIT"
@@ -7026,16 +7059,68 @@ test_the_kill_reserve_is_eight_seconds() {
     if [[ -z "$req" ]]; then control_kill_from "$cap"; else control_kill_by "$req" "$cap"; fi
     assert_eq "$CONTROL_KILL_AT" "$want" "cap $cap, request ${req:-not yet}"
   done
-  body="$(declare -f control_end)"
-  rest="$body"
-  for p in 'control_kill_from "$cap"' 'control_until "$CONTROL_KILL_AT"' 'control_ask kill' 'control_kill_by "$SECONDS" "$cap"' 'control_until "$CONTROL_KILL_AT"'; do
-    if [[ "$rest" != *"$p"* ]]; then
-      _t_fail "control_end: [$p] not there, or not in its order"
-      break
-    fi
-    rest="${rest#*"$p"}"
+  date() { echo 5000; }
+  control_clock() {
+    CONTROL_CLOCK="${T_CLOCK%% *}" T_CLOCK="${T_CLOCK#* }"
+    echo "clock $CONTROL_CLOCK" >>"$T_TMP/end-log"
+  }
+  control_until() {
+    echo "until $1" >>"$T_TMP/end-log"
+    T_UNTILS=$((T_UNTILS + 1))
+    [[ $T_UNTILS -ne $T_EOF ]] || CONTROL_EOF=1
+  }
+  control_ask() { echo "ask $1" >>"$T_TMP/end-log"; }
+  control_read() { echo "read $*" >>"$T_TMP/end-log"; return 1; }
+  control_line() { echo "line $*" >>"$T_TMP/end-log"; CL_RC=1 CL_LINE=""; }
+  for case in "its pipe's end read in the first wait|5020|1000|1|clock 1000;until 1012" \
+    "no end by the reserve: the KILL asked at 1012|5020|1000 1012|0|clock 1000;until 1012;ask kill;clock 1012;until 1020" \
+    "the first wait back early: the KILL asked at 1004|5020|1000 1004|0|clock 1000;until 1012;ask kill;clock 1004;until 1012" \
+    "its pipe's end read after the KILL|5020|1000 1012|2|clock 1000;until 1012;ask kill;clock 1012;until 1020" \
+    "a cap 5s ahead: the reserve already begun|5005|1000 1000|0|clock 1000;until 997;ask kill;clock 1000;until 1005"; do
+    IFS='|' read -r name date clocks eof want <<<"$case"
+    rm -f "$T_TMP/end-log"
+    T_CLOCK="$clocks " T_UNTILS=0 T_EOF=$eof
+    CONTROL_NAME=control1 CONTROL_WRAP=4242 CONTROL_PID=4242 CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_EOF=""
+    CONTROL_ASKED="" CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED="" CONTROL_MINTED_AT=0
+    UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" WORK="$T_TMP/work"
+    control_end "$date" >/dev/null
+    got="$(tr '\n' ';' <"$T_TMP/end-log" 2>/dev/null)"
+    assert_eq "$got" "$want;" "$name: what control_end asked, in order"
   done
-  assert_not_contains "$body" "CONTROL_KILL_WAIT" "control_end's own sum"
+  unset -f date control_clock control_until control_ask control_read control_line
+}
+
+# Round 130 (owner, review round 116's C2/SEC-2): only a whole, valid end line of its own, the only one, is its end
+# seen; with anything else, a control that was started "may still be running". The third field: 1, the last
+# line cut.
+test_only_a_whole_valid_end_line_is_its_end_seen() {
+  local case name lines partial want out
+  load
+  end_stand_in_run
+  WORK="$T_TMP/work"
+  for case in "a whole end line%CONTROL control1 ended exit 80;CONTROL control1 status 80%%seen" \
+    "an end by signal 9%CONTROL control1 ended signal 9;CONTROL control1 status 137%%seen" \
+    "its end line alone, whole%CONTROL control1 ended exit 80%%seen" \
+    "its end line whole, the status after it cut%CONTROL control1 ended exit 80;CONTROL control1 stat%1%seen" \
+    "its end line with no number%CONTROL control1 ended exit%%running" \
+    "its end line cut, the last%CONTROL control1 ended exit 8%1%running" \
+    "its end line cut in its word, the last%CONTROL control1 ended ex%1%running" \
+    "an end of an unknown kind%CONTROL control1 ended stopped 80%%running" \
+    "a number with a leading zero%CONTROL control1 ended exit 080%%running" \
+    "a number too long%CONTROL control1 ended exit 1234%%running" \
+    "two end lines%CONTROL control1 ended exit 80;CONTROL control1 ended exit 81;CONTROL control1 status 81%%running" \
+    "the same end line twice%CONTROL control1 ended exit 80;CONTROL control1 ended exit 80;CONTROL control1 status 80%%running" \
+    "another control's end line%CONTROL control2 ended exit 80%%running"; do
+    IFS='%' read -r name lines partial want <<<"$case"
+    CONTROL_LINES="$(printf '%s' "$lines" | tr ';' '\n')"$'\n'
+    CONTROL_PARTIAL="$partial" CONTROL_ASKED="" CONTROL_PID=4242 CONTROL_WRAP=""
+    out="$(control_notes control1)"
+    if [[ "$want" == seen ]]; then
+      assert_not_contains "$out" "may still be running" "$name"
+    else
+      assert_contains "$out" "control1's keeper did not report its end: control1 may still be running" "$name"
+    fi
+  done
 }
 
 # Round 127g (owner, SEC-1): the KILL sent is told apart from the control's end. In a copy whose keeper's
@@ -7125,7 +7210,7 @@ test_a_failed_start_is_never_a_result_in_its_keepers_lines() {
     "failed gate;sent kill startup;ended signal 9;status 137" "failed request-pipe;sent kill startup;ended signal 9;status 137" \
     "failed descriptors;sent kill startup;unended" "failed descriptors;failed signal;unended" "lost"; do
     CONTROL_LINES="$(printf '%s' "$lines" | tr ';' '\n' | sed 's/^/CONTROL control1 /')"$'\n'
-    CONTROL_PARTIAL="" CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED="" CONTROL_MINTED_AT=0
+    CONTROL_PARTIAL="" CONTROL_EOF=1 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED="" CONTROL_MINTED_AT=0
     UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" CONTROL_RC=""
     out="$(control_judge control1 2>&1; printf '|%s|%s|%s|%s|%s|%s|%s' "$CONTROL_RC" "$CONTROL_PENDING" "$CONTROL_CONFIRMED" "$CONTROL_UNCONFIRMED" "$UNRECEIVED" "$STOP_LINES" "$WRITES_UNKNOWN")"
     assert_eq "$out" "|| control1|||||" "[$lines]: the result, pending, confirmed, unrevoked, never received, stops, writes"
@@ -9061,7 +9146,14 @@ test_a_controls_decision_comes_only_from_its_wrappers_status_line() {
   end_stand_in_run
   # Round 129 (owner, review round 115's C1/SEC-1): a result needs its keeper's whole end line just before its
   # status, agreeing with it; a status alone, or any other shape, is none.
+  # Round 130 (owner, review round 116's C1/SEC-1): and its pipe read to its end ("open": not); a record of one
+  # kind twice is none. The third field: 1, the last line cut; open, the pipe's end not read.
   for case in "clean, one token%CONTROL control1 ended exit 81|CONTROL control1 status 81%%yes:control1-token4" \
+    "a whole pair, its pipe's end not read (round 130)%CONTROL control1 ended exit 81|CONTROL control1 status 81%open%none" \
+    "asked to stop twice (round 130)%CONTROL control1 asked term|CONTROL control1 asked term|CONTROL control1 ended exit 81|CONTROL control1 status 81%%none" \
+    "told to stop twice (round 130)%CONTROL control1 sent term request|CONTROL control1 sent term deadline|CONTROL control1 ended exit 81|CONTROL control1 status 81%%none" \
+    "bytes counted twice for one pipe (round 130)%CONTROL control1 stray term 3|CONTROL control1 stray term 3|CONTROL control1 ended exit 81|CONTROL control1 status 81%%none" \
+    "a stop of each kind asked, one sent (round 130)%CONTROL control1 asked term|CONTROL control1 sent term request|CONTROL control1 asked kill|CONTROL control1 ended exit 81|CONTROL control1 status 81%%yes:control1-token4" \
     "clean, its command failed%CONTROL control1 ended exit 113|CONTROL control1 status 113%%yes:control1-token4" \
     "one token not confirmed%CONTROL control1 ended exit 65|CONTROL control1 status 65%%no:control1-token4" \
     "a request with no answer in time%CONTROL control1 ended exit 69|CONTROL control1 status 69%%stop" \
@@ -9105,7 +9197,9 @@ test_a_controls_decision_comes_only_from_its_wrappers_status_line() {
     "a stop asked of an unknown kind%CONTROL control1 asked stop|CONTROL control1 status 81%%none"; do
     IFS='%' read -r name lines partial want <<<"$case"
     CONTROL_NAME=control1 CONTROL_MINTED_AT=3 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED=""
-    CONTROL_UNREC="" UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" CONTROL_PARTIAL="$partial"
+    CONTROL_UNREC="" UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" CONTROL_PARTIAL="" CONTROL_EOF=1
+    [[ "$partial" != 1 ]] || CONTROL_PARTIAL=1
+    [[ "$partial" != open ]] || CONTROL_EOF=""
     CONTROL_LINES="$(printf '%s' "$lines" | tr '|' '\n')"
     [[ -z "$CONTROL_LINES" ]] || CONTROL_LINES="$CONTROL_LINES"$'\n'
     control_judge control1 >/dev/null

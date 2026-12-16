@@ -151,6 +151,7 @@ CONTROL_WRAP=""     # its keeper, whose unnamed pipe (fd 8) brings its lines, an
 CONTROL_LINES=""    # what has come through that pipe after the process id
 CONTROL_PARTIAL=""  # set if a line came cut short
 CONTROL_GONE=""     # set once its wrapper was found gone: the pipe is then read to its end (round 127)
+CONTROL_EOF=""      # set once that end was read: every line its keeper wrote is in (round 130)
 CONTROL_REQ=""      # the run's private folder for its controls' request pipes (round 127f): never deleted
 CONTROL_ASKED=""    # the requests (term, kill) the run has made of the control running now (round 127f)
 CONTROL_TRACE=""    # tests only: a folder for the keeper's trace and hold points; empty in a real run
@@ -158,6 +159,7 @@ CL_RC="" CL_LINE="" # control_line's last read: its status (3: cut) and line (ro
 CONTROL_MINTED_AT=0 # MINTED as it started: its token is named <id>-token<this + 1>
 CONTROL_END_S=0     # its end, in the shell's SECONDS
 CONTROL_KILL_AT=0   # the clean-up's deadline for its control's end, before or after the KILL request (round 129)
+CONTROL_CLOCK=0     # the shell's SECONDS as control_end read them, through control_clock (round 130)
 CONTROL_RC=""       # its exit status (control_exit's bits), as its keeper said it, once judged
 CONTROL_TOLD=""     # set once a stop has been passed on to it
 CONTROL_UNREC=""    # the requests it reports as possibly issued, never received
@@ -2334,7 +2336,7 @@ control_start() { # <command…>
   CONTROL_END=$(($(date +%s) + CONTROL_SECS - 5))
   CONTROL_END_S=$((SECONDS + CONTROL_SECS - 5))
   CONTROL_RC="" CONTROL_TOLD="" CONTROL_PID="" CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_ASKED="" CONTROL_GONE=""
-  CONTROL_WRAP=""
+  CONTROL_WRAP="" CONTROL_EOF=""
   CONTROL_MINTED_AT=$MINTED
   if ! control_pipes; then
     CONTROL_PARTIAL=1
@@ -2407,7 +2409,8 @@ control_ask() { # term | kill
 # The keeper (round 127f, owner; round127e-proposal.md sections 4-7), KEEP_PERL with an empty
 # environment and only perl's own modules. Its arguments: the control's name and number, the two
 # request pipes, when to send TERM and KILL (seconds from its own start, on the monotonic clock), and a
-# trace folder (tests only; empty in a real run). Inherited: fd 1, the run's pipe; fd 6, the gate's
+# trace folder (tests only; empty in a real run). Inherited: fd 1, the run's pipe; fd 2, the run's own errors
+# (where a pair not written whole is said, round 130); fd 6, the gate's
 # write end; fds 7 and 9, the run's own ends of the request pipes. In order, it:
 # - closes every other descriptor it inherited, before it opens anything (round 127f, owner): bash keeps
 #   the gate's process-substitution descriptor (63) open, and while the keeper held it the control never
@@ -2437,8 +2440,8 @@ control_ask() { # term | kill
 #   hold them back. It writes at most a dozen short lines, so its writes never wait on the run.
 # - an error inside: failed internal, then KILL to the control if not yet collected.
 # Its lines: pid, asked, sent, stray (a count), ended, status (an exit code, or 128 + the signal),
-# lost, failed, unended; each "CONTROL <id> …". Its end and status are one write, checked; if that write
-# fails or is short, "failed write" follows on a line of its own (round 129).
+# lost, failed, unended; each "CONTROL <id> …". Its end and status are one write, checked, and its last on the
+# pipe (round 129); if that write fails or is short, it says so on fd 2, never on the pipe (round 130).
 # Hold points (tests only: none without a trace folder): the keeper waits at a named point until the
 # test writes a byte to that point's pipe. A signal (the control's CHLD) doesn't end the wait: it is
 # resumed, the CHLD byte left for the loop; the wait never lasts beyond 30s ("unheld" in the trace).
@@ -2503,15 +2506,17 @@ sub strays {
   %stray = ();
 }
 # Round 129 (review round 115, C1/SEC-1): the end and the status together, in one write, its result checked.
-# A write that fails or is short is followed by a line of its own (a newline first ends any part written),
-# so the run never takes part of the pair for the whole, and is told why.
+# Round 130 (review round 116, C1/SEC-1): a write that fails or is short is said on fd 2 only, never on the pipe,
+# and nothing follows the pair there: no later byte can complete a cut line. The run reads the pipe to its end
+# and takes a result only from a whole pair, last.
 sub pair {
   my ($end, $st) = @_;
   my $both = "CONTROL $id ended $end\nCONTROL $id status $st\n";
   my $n = syswrite(STDOUT, $both);
-  trace("pair ended $end, status $st: " . (defined $n ? $n : "failed") . " of " . length($both) . " bytes");
+  my $got = (defined $n ? $n : "failed") . " of " . length($both) . " bytes";
+  trace("pair ended $end, status $st: $got");
   return if defined $n && $n == length($both);
-  syswrite(STDOUT, "\nCONTROL $id failed write\n");
+  syswrite(STDERR, "keeper $id: its end and status not written whole ($got): no result\n");
 }
 sub ended {
   my $s = shift;
@@ -2636,7 +2641,8 @@ if (!$done) { strays(); out("unended") }
 exit 0;
 '
 
-# 0 once the control's status has come; 1 as soon as a stop comes instead, or if one came while it
+# 0 once its keeper's pipe has been read to its end, or its cap has passed (round 130: not at the status line,
+# so what follows that is judged too); 1 as soon as a stop comes instead, or if one came while it
 # started. A stop is passed on to the control as it comes; it is acted on within about a second
 # (bash 3.2's read of a pipe isn't cut short by a signal, so the pipe is read a second at a time: a
 # change of stop behaviour the owner decides on before any live use). Signals are held again after.
@@ -2666,27 +2672,35 @@ control_stop() { # <status> — a stop while a control runs: kept, and asked of 
 
 # One read of the control's pipe, for at most a second; builtins only, no program (none may get fd 8).
 # bash 3.2's read gives the same status when nothing came within the second and at the pipe's end, so
-# the end is told otherwise: 1 once the status line has come, the wrapper is gone, or <cap> (in the
-# shell's SECONDS) has passed, checked after every read, a line or not (round 127g, C1). A last line cut short (no newline), or one not whole as control_line
-# got it back, is kept, and marks it partial. Once the wrapper is gone, what it wrote before it ended
-# (after a read that timed out, its status perhaps) is read to the pipe's end first (round 127):
-# nothing else writes to it, so those reads end at once. The clean-up, where stops are ignored, reads
-# for as long as its cap allows (<seconds>), so a line can't come as a read's time runs out (bash 3.2
-# drops what that read had taken) except at the cap.
+# the end is told otherwise: 1 once the pipe's end has been read, or <cap> (in the shell's SECONDS) has
+# passed, checked after every read, a line or not (round 127g, C1). Round 130 (review round 116's C1/SEC-1): a
+# status line no longer ends the reading: whatever follows it (another status, another control's line, a
+# note) is read and judged too, and no line extends the cap. A last line cut short (no newline), or one not
+# whole as control_line got it back, is kept, and marks it partial. Once the wrapper is gone, what it wrote
+# before it ended (after a read that timed out, its status perhaps) is read to the pipe's end (round 127):
+# nothing else writes to it, so those reads end at once; a read then that brings nothing is that end
+# (CONTROL_EOF). The clean-up, where stops are ignored, reads for as long as its cap allows (<seconds>), so a
+# line can't come as a read's time runs out (bash 3.2 drops what that read had taken) except at the cap.
 control_read() { # <cap, in SECONDS> [seconds: the read's own limit, 1 if none]
   local line="" rc=0
   control_line "${2:-1}"
   rc=$CL_RC line="$CL_LINE"
   if [[ $rc -eq 0 ]]; then
     CONTROL_LINES="$CONTROL_LINES$line"$'\n'
-    [[ "$line" != "CONTROL $CONTROL_NAME status "* ]] || return 1
     # Round 127g (C1): a line never extends the cap, however many come.
     [[ $SECONDS -lt $1 ]] || return 1
     return 0
   fi
   if [[ $rc -eq 3 || -n "$line" ]]; then CONTROL_LINES="$CONTROL_LINES$line"$'\n' CONTROL_PARTIAL=1; fi
   if ! kill -0 "$CONTROL_WRAP" 2>/dev/null; then
-    [[ -z "$CONTROL_GONE" ]] || return 1
+    if [[ -n "$CONTROL_GONE" ]]; then
+      # Its writer already gone before this read: a read that brings nothing is the pipe's end; a cut last line
+      # (kept above) is read past once more; a read whose return was itself cut (3) ends here, its end unknown.
+      [[ $rc -ne 3 ]] || return 1
+      [[ -z "$line" ]] || return 0
+      CONTROL_EOF=1
+      return 1
+    fi
     CONTROL_GONE=1
     return 0
   fi
@@ -2723,7 +2737,7 @@ control_line_read() { # <seconds> — in control_line's subshell: <status>:<byte
   printf '%s:%s:%s.' "$r" "${#l}" "$l"
 }
 
-# The keeper's lines until its status, by <deadline> (the shell's SECONDS) at the latest (round 127g, C1).
+# The keeper's lines until its pipe's end (round 130), by <deadline> (the shell's SECONDS) at the latest (round 127g, C1).
 # SECONDS and read's limit are whole seconds and a read may start late in a second, so a read is started
 # only with two seconds left and given what is left less one: it ends before the deadline. control_read
 # checks the deadline after every line, so no line extends it.
@@ -2739,6 +2753,9 @@ control_kill_by() { # <request> <cap>
   CONTROL_KILL_AT=$(($1 + CONTROL_KILL_WAIT))
   ((CONTROL_KILL_AT <= $2)) || CONTROL_KILL_AT=$2
 }
+# The shell's SECONDS, as control_end reads them (round 130, review round 116's C3/SEC-4): one place, so a test
+# can run control_end itself with readings of its own and see every deadline it sets.
+control_clock() { CONTROL_CLOCK=$SECONDS; }
 
 # The control's end and its result: once it has ended, or (in the clean-up) by <cap> at the latest,
 # when its keeper is asked to stop it outright (round 127f: the run signals nothing). Its keeper's
@@ -2747,18 +2764,22 @@ control_kill_by() { # <request> <cap>
 # Round 127g (C1): the cap is one deadline, never moved by lines. CONTROL_KILL_WAIT of it is kept back for
 # the control's end after its KILL; that wait's own deadline is set once, at the request, within the cap.
 # No read is started that could end past either (control_until): the cap holds whatever the keeper writes.
+# Round 130 (review round 116's C1/SEC-1): the reading goes on to the keeper's pipe's end, past its status; the
+# KILL is asked if that end has not been read by the reserve, and with no end by the cap there is no result.
 control_end() { # [cap, in seconds since 1970]
   local id="$CONTROL_NAME" cap s now
   if [[ -n "$1" && -n "$CONTROL_WRAP" ]]; then
     # SECONDS read before the date: a second turning between them makes the deadline earlier, never later.
-    s=$SECONDS
+    control_clock
+    s=$CONTROL_CLOCK
     now=$(date +%s 3>&- 7>&- 8<&- 9>&-)
     cap=$((s + $1 - now))
     control_kill_from "$cap"
     control_until "$CONTROL_KILL_AT"
-    if [[ "$CONTROL_LINES" != *"CONTROL $id status "* ]]; then
+    if [[ -z "$CONTROL_EOF" ]]; then
       control_ask kill
-      control_kill_by "$SECONDS" "$cap"
+      control_clock
+      control_kill_by "$CONTROL_CLOCK" "$cap"
       control_until "$CONTROL_KILL_AT"
     fi
   fi
@@ -2776,15 +2797,21 @@ control_end() { # [cap, in seconds since 1970]
 # "stopped outright" needs both its KILL sent and its end by signal 9; with no end line it may still be
 # running. A request the run made that its keeper didn't confirm is said, as are bytes written into a
 # request pipe (counted only). After a KILL, what the control started may go on (an open limit).
-control_notes() { # <id> — from CONTROL_LINES, CONTROL_ASKED, CONTROL_PID
-  local id="$1" rest="$CONTROL_LINES" l sent="" asked="" ended="" lost="" k s
+# Round 130 (review round 116's C2/SEC-2): its end is seen only from a whole, valid end line, the only one: a
+# cut one (the last line, marked partial), a malformed one, or two, is no end seen.
+control_notes() { # <id> — from CONTROL_LINES, CONTROL_PARTIAL, CONTROL_ASKED, CONTROL_PID
+  local id="$1" rest="$CONTROL_LINES" l sent="" asked="" ended="" ends=0 lost="" k s
   while [[ -n "$rest" ]]; do
     l="${rest%%$'\n'*}"
     if [[ "$rest" == *$'\n'* ]]; then rest="${rest#*$'\n'}"; else rest=""; fi
     case "$l" in
       "CONTROL $id sent "*) sent="$sent ${l#"CONTROL $id sent "}" ;;
       "CONTROL $id asked "*) asked="$asked ${l#"CONTROL $id asked "}" ;;
-      "CONTROL $id ended "*) ended="${l#"CONTROL $id ended "}" ;;
+      "CONTROL $id ended "*) ends=$((ends + 1)) ended=""
+        if [[ "$l" =~ ^CONTROL\ $id\ ended\ ((exit|signal)\ (0|[1-9][0-9]{0,2}))$ ]] \
+          && [[ -z "$CONTROL_PARTIAL" || -n "$rest" ]]; then
+          ended="${BASH_REMATCH[1]}"
+        fi ;;
       "CONTROL $id stray "*) s="${l#"CONTROL $id stray "}"
         say "note: unexpected data on $id's ${s%% *} request pipe (${s#* } bytes), ignored" ;;
       "CONTROL $id lost") lost=1
@@ -2792,6 +2819,7 @@ control_notes() { # <id> — from CONTROL_LINES, CONTROL_ASKED, CONTROL_PID
       "CONTROL $id failed "*) say "note: $id's keeper failed (${l#"CONTROL $id failed "}): no result" ;;
     esac
   done
+  [[ $ends -eq 1 ]] || ended=""
   if [[ "$ended" == "exit $CONTROL_NOSTART" ]]; then say "note: $id failed its own start checks before its command ran (exit $CONTROL_NOSTART): no result"; fi
   if [[ "$sent" == *" term deadline"* ]]; then say "note: $id's work took longer than its share of its ${CONTROL_SECS}s: it was told to stop (TERM sent)"; fi
   if [[ "$sent" == *" term request"* ]]; then say "note: $id was told to stop as the run stopped (TERM sent)"; fi
@@ -2833,14 +2861,25 @@ control_notes() { # <id> — from CONTROL_LINES, CONTROL_ASKED, CONTROL_PID
 # the marker, a signal's, another control's, nothing) is no result: the control stays pending, its
 # tokens NOT confirmed, the clean-up INCOMPLETE (owner, 2026-11-25). Its token is named as
 # request_token names it: <id>-token<MINTED+1>.
-control_judge() { # <id> — from CONTROL_LINES, CONTROL_PARTIAL, CONTROL_MINTED_AT
-  local id="$1" all="${CONTROL_LINES%$'\n'}" l rest s label p prev="" ended=""
+# Round 130 (owner, review round 116's C1/SEC-1): and only once its pipe was read to its end (CONTROL_EOF), the
+# status the last line there; a record of one kind twice (asked term, asked kill, sent term, sent kill, stray
+# term, stray kill, ended, status) is no result.
+control_judge() { # <id> — from CONTROL_LINES, CONTROL_PARTIAL, CONTROL_EOF, CONTROL_MINTED_AT
+  local id="$1" all="${CONTROL_LINES%$'\n'}" l rest s label p prev="" ended="" k seen="|"
   CONTROL_RC=""
-  [[ -z "$CONTROL_PARTIAL" && -n "$all" && "$CONTROL_LINES" == "$all"$'\n' ]] || return 0
+  [[ -n "$CONTROL_EOF" && -z "$CONTROL_PARTIAL" && -n "$all" && "$CONTROL_LINES" == "$all"$'\n' ]] || return 0
   rest="$all"
   while :; do
     l="${rest%%$'\n'*}"
     [[ "$l" =~ ^CONTROL\ $id\ (asked\ (term|kill)|sent\ (term|kill)\ (request|deadline|error)|stray\ (term|kill)\ [1-9][0-9]{0,9}|ended\ (exit|signal)\ (0|[1-9][0-9]{0,2})|status\ (0|[1-9][0-9]{0,2}))$ ]] || return 0
+    k="${BASH_REMATCH[1]}"
+    case "$k" in
+      asked*) ;;
+      sent* | stray*) k="${k% *}" ;;
+      *) k="${k%% *}" ;;
+    esac
+    [[ "$seen" != *"|$k|"* ]] || return 0
+    seen="$seen$k|"
     [[ "$rest" == *$'\n'* ]] || break
     prev="$l"
     rest="${rest#*$'\n'}"
