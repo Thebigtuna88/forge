@@ -124,6 +124,7 @@ readonly FD_LIST="/dev/fd" # where a process's own open descriptors are listed (
 readonly READ_PERL="/usr/bin/perl" # the checked reader's only program, macOS's own (round 123, owner): none, no answer read
 readonly READ_MAX=4194304 # the most bytes into -b takes from one answer (round 123)
 readonly READ_SECS=5      # the checked reader's limit for an answer already in a file (round 123)
+readonly KEEP_PERL="/usr/bin/perl" # a control's keeper's only program, macOS's own (round 127f, owner): none, the control never starts
 CLEANUP_DEADLINE=""
 HELD_KEPT=""        # tokens this run stored for a later check: never revoked by its clean-up
 CONFIRMED_TOKENS="" # tokens confirmed revoked, outside a2-probe: see revocation_judged
@@ -141,19 +142,19 @@ CONTROL_ID=""       # inside a control: its name, which its tokens' names start 
 CONTROL_PENDING=""  # controls that haven't said they are done: their tokens count as NOT confirmed
 CONTROL_CONFIRMED="" # names of control tokens their control confirmed revoked (HTTP 401)
 CONTROL_UNCONFIRMED="" # names of control tokens their control could not confirm
-CONTROL_PID=""      # the control running now, in the background (round 74, C1, SEC-1)
+CONTROL_PID=""      # the control running now, as its keeper names it: never signalled by the run (round 127f)
 CONTROL_NAME=""     # its name
-CONTROL_WATCH=""    # its watchdog
-CONTROL_WRAP=""     # the wrapper whose unnamed pipe (fd 8) brings its status, and only that (round 110)
+CONTROL_WRAP=""     # its keeper, whose unnamed pipe (fd 8) brings its lines, and only those (rounds 110, 127f)
 CONTROL_LINES=""    # what has come through that pipe after the process id
 CONTROL_PARTIAL=""  # set if a line came cut short
-CONTROL_KILLED=""   # set if it was stopped outright
 CONTROL_GONE=""     # set once its wrapper was found gone: the pipe is then read to its end (round 127)
+CONTROL_REQ=""      # the run's private folder for its controls' request pipes (round 127f): never deleted
+CONTROL_ASKED=""    # the requests (term, kill) the run has made of the control running now (round 127f)
+CONTROL_TRACE=""    # tests only: a folder for the keeper's trace and hold points; empty in a real run
 CL_RC="" CL_LINE="" # control_line's last read: its status (3: cut) and line (round 127)
 CONTROL_MINTED_AT=0 # MINTED as it started: its token is named <id>-token<this + 1>
-CONTROL_END_S=0     # its end, and when its watchdog tells it to stop, in the shell's SECONDS
-CONTROL_TOLD_AT_S=0
-CONTROL_RC=""       # its exit status (control_exit's bits), as its wrapper said it, once judged
+CONTROL_END_S=0     # its end, in the shell's SECONDS
+CONTROL_RC=""       # its exit status (control_exit's bits), as its keeper said it, once judged
 CONTROL_TOLD=""     # set once a stop has been passed on to it
 CONTROL_UNREC=""    # the requests it reports as possibly issued, never received
 CONTROL_END=""      # inside a control: when its own clean-up must have ended
@@ -279,8 +280,9 @@ cleanup_tokens_first() { # <status> <start>
     cancel_waiting_runs || true
   fi
   # A control the stop found running settles its own tokens meanwhile, told to stop as the stop came;
-  # its record is collected here, by the clean-up's cap at the latest (round 74, C1, SEC-1).
-  if [[ -n "$CONTROL_PID" ]]; then control_collect; fi
+  # its record is collected here, by the clean-up's cap at the latest (round 74, C1, SEC-1), whether
+  # or not its keeper named it (round 127f: nothing here signals it by number).
+  if [[ -n "$CONTROL_WRAP" ]]; then control_collect; fi
   settle_tokens "the clean-up's time cap (${CLEANUP_SECS}s) was reached"
   cleanup_summary
 }
@@ -606,27 +608,56 @@ app_api_curl() { with_timeout "$(call_secs)" app_api_curl_run "$@"; } # the app'
 # .curlrc is read. Its standard input is the caller's (the headers, through a pipe). Every other
 # descriptor is closed first: bash keeps a process substitution's own descriptor (63) open, and curl
 # must hold nothing but its input, its answer and /dev/null (the test found 63). Round 116 (review-lens
-# round 102, C5; owner): whatever their numbers (above 254 too), as FD_LIST lists them, in this
-# subshell only (the run keeps its own). The list is read again once they are closed: if it can't
-# be read, lacks 0, 1 or 2, or still shows one open, curl is never started (status 125).
+# round 102, C5; owner): whatever their numbers (above 254 too), as close_inherited closes them, in this
+# subshell only (the run keeps its own); if that fails, curl is never started (status 125).
 app_api_curl_run() {
   (
-    local f fd seen pass
-    for pass in close check; do
-      seen=""
-      for f in "$FD_LIST"/*; do
-        fd="${f##*/}"
-        [[ "$fd" =~ ^[0-9]+$ ]] || exit 125
-        if [[ $fd -le 2 ]]; then seen="$seen $fd"
-        elif [[ "$pass" == close ]]; then eval "exec $fd>&-"
-        elif (: >&"$fd") 2>/dev/null; then exit 125 # still open (the list's own, closed once read, isn't)
-        fi
-      done
-      [[ "$seen" == *" 0"* && "$seen" == *" 1"* && "$seen" == *" 2"* ]] || exit 125
-    done
+    close_inherited || exit 125
     exec /usr/bin/env -i PATH=/usr/bin:/bin HOME=/var/empty "$APP_API_CURL" -q "$@"
   )
 }
+
+# Closes every descriptor of the calling shell but 0, 1 and 2, whatever their numbers (above 254 too), as
+# FD_LIST lists them, then reads the list again: 1 if it can't be read, has an entry not a number, lacks
+# 0, 1 or 2, or still shows one open (the list's own, closed once read, isn't). Only in a process of its
+# own (a subshell, a control), which loses them; its parent and the keeper keep theirs. Shared by curl's
+# path (round 116) and a control before its gate (round 127f, owner).
+close_inherited() {
+  local f fd seen pass
+  for pass in close check; do
+    seen=""
+    for f in "$FD_LIST"/*; do
+      fd="${f##*/}"
+      [[ "$fd" =~ ^[0-9]+$ ]] || return 1
+      if [[ $fd -le 2 ]]; then seen="$seen $fd"
+      elif [[ "$pass" == close ]]; then eval "exec $fd>&-"
+      elif (: >&"$fd") 2>/dev/null; then return 1
+      fi
+    done
+    [[ "$seen" == *" 0"* && "$seen" == *" 1"* && "$seen" == *" 2"* ]] || return 1
+  done
+}
+
+# A control's own channels, checked once close_inherited has run and before its gate is read (round 127f,
+# owner): 0 its gate, an unnamed pipe (no link) open read-only; 1 and 2 /dev/null (its device and inode),
+# open write-only. 1 if not. Perl with an empty environment, as the keeper; it reads nothing.
+# shellcheck disable=SC2016 # perl's own $, never bash's
+readonly CONTROL_CHANNELS='
+use strict;
+use warnings;
+use Fcntl qw(S_ISFIFO F_GETFL O_ACCMODE O_RDONLY O_WRONLY);
+my @n = stat("/dev/null");
+my @i = stat(STDIN);
+my $f = fcntl(STDIN, F_GETFL, 0);
+exit 1 unless @n && @i && S_ISFIFO($i[2]) && $i[3] == 0 && defined $f && ($f & O_ACCMODE) == O_RDONLY;
+for my $h (*STDOUT, *STDERR) {
+  my @s = stat($h);
+  my $g = fcntl($h, F_GETFL, 0);
+  exit 1 unless @s && $s[0] == $n[0] && $s[1] == $n[1] && defined $g && ($g & O_ACCMODE) == O_WRONLY;
+}
+exit 0;
+'
+control_channels() { /usr/bin/env -i "$KEEP_PERL" -e "$CONTROL_CHANNELS"; }
 
 git_secs() { # <app git args…> — its time limit, by what it does
   case "$(git_subcommand "$@")" in
@@ -766,9 +797,9 @@ into() { # [-2] [-b] <var> <command…>
       if read_whole "$_i_out" "$_i_mark"; then _i_out="$RW_OUT"; else _i_out="" _i_unread=1; fi
       RW_OUT=""
     elif [[ -n "$_i_both" ]]; then
-      _i_out="$(exec 3>&- 8<&- 2>&1; in_job "$@")" || _i_rc=$?
+      _i_out="$(exec 3>&- 7>&- 8<&- 9>&- 2>&1; in_job "$@")" || _i_rc=$?
     else
-      _i_out="$(exec 3>&- 8<&-; in_job "$@")" || _i_rc=$?
+      _i_out="$(exec 3>&- 7>&- 8<&- 9>&-; in_job "$@")" || _i_rc=$?
     fi
   else
     _i_f="$(umask 077 && mktemp "${WORK:-${TMPDIR:-/tmp}}/out.XXXXXX" 2>/dev/null)" || die "can't make a file for a request's output"
@@ -776,9 +807,9 @@ into() { # [-2] [-b] <var> <command…>
       _i_secs="$(call_secs "${IR_SECS:-$CALL_SECS}")"
       into_piped "$_i_both" "$_i_secs" "$_i_mark" "$@" >"$_i_f" &
     elif [[ -n "$_i_both" ]]; then
-      in_job "$@" >"$_i_f" 2>&1 3>&- 8<&- &
+      in_job "$@" >"$_i_f" 2>&1 3>&- 7>&- 8<&- 9>&- &
     else
-      in_job "$@" >"$_i_f" 3>&- 8<&- &
+      in_job "$@" >"$_i_f" 3>&- 7>&- 8<&- 9>&- &
     fi
     _i_pid=$!
     REQ_JOBS="$REQ_JOBS $_i_pid"
@@ -812,7 +843,7 @@ in_job() { IN_JOB=1; "$@"; } # <command…> — into's job (a subshell): what it
 into_piped() { # <-2 or empty> <seconds> <mark> <command…>
   local both="$1" secs="$2" mark="$3" _ip_s
   shift 3
-  exec 3>&- 8<&-
+  exec 3>&- 7>&- 8<&- 9>&-
   ([[ -z "$both" ]] || exec 2>&1; in_job "$@") | checked_read pipe "$secs" "$READ_MAX" "$mark"
   _ip_s=("${PIPESTATUS[@]}")
   printf '%s' "${_ip_s[1]}"
@@ -969,7 +1000,7 @@ stop_requests() {
 # the foreground ended.
 nap() { # <seconds>
   local pid
-  sleep "$1" 3>&- 8<&- & # a control's pipe closed for it (round 109)
+  sleep "$1" 3>&- 7>&- 8<&- 9>&- & # a control's pipe closed for it (round 109)
   pid=$!
   REQ_JOBS="$REQ_JOBS $pid"
   job_wait "$pid" || true
@@ -2084,7 +2115,7 @@ with_timeout() { # <seconds> <command…>
       fi
       ;;
   esac
-  if [[ -n "${WT_STDIN:-}" ]]; then "$@" <&0 3>&- 8<&- & else "$@" 3>&- 8<&- & fi
+  if [[ -n "${WT_STDIN:-}" ]]; then "$@" <&0 3>&- 7>&- 8<&- 9>&- & else "$@" 3>&- 7>&- 8<&- 9>&- & fi
   pid=$!
   (
     # A signal to the whole process group (closing the window) must not end the watchdog: a subshell
@@ -2092,7 +2123,7 @@ with_timeout() { # <seconds> <command…>
     trap '' HUP INT TERM
     /bin/sleep "$secs" # the clock itself, never a function of that name (round 72)
     kill_tree "$pid"
-  ) </dev/null >/dev/null 2>&1 3>&- 8<&- &
+  ) </dev/null >/dev/null 2>&1 3>&- 7>&- 8<&- 9>&- &
   w=$!
   REQ_JOBS="$REQ_JOBS $pid $w"
   # A caught signal interrupts wait while the command may still run: job_wait waits again, under the
@@ -2122,7 +2153,7 @@ with_timeout() { # <seconds> <command…>
 kill_tree() { # <pid> — stop it, then KILL it and every process below it
   local p
   kill -STOP "$1" 2>/dev/null || return 0
-  for p in $(pgrep -P "$1" 2>/dev/null 3>&- 8<&-); do kill_tree "$p"; done # no control pipe for pgrep (round 110)
+  for p in $(pgrep -P "$1" 2>/dev/null 3>&- 7>&- 8<&- 9>&-); do kill_tree "$p"; done # no control pipe for pgrep (round 110)
   kill -KILL "$1" 2>/dev/null
 }
 
@@ -2242,11 +2273,11 @@ control_begin() { # <name> — inside a control: only its own tokens, named afte
   WRITES_OUT="" WRITES_UNKNOWN="" STOP_LINES=""
 }
 
-# A control runs in the background, bounded as a whole (round 74, C1, SEC-1). Its watchdog tells it
-# to stop (TERM) once its work has had its share, which leaves its own clean-up REVOKE_SECS (and
-# CALL_SECS for the request it may be in), and stops it outright (KILL) at CONTROL_SECS. A stop to
-# the run while a control works isn't held until the control ends any more: the control is told to
-# stop and settles its own tokens while the run's clean-up runs, which collects its result
+# A control runs in the background, bounded as a whole (round 74, C1, SEC-1). Its keeper tells it to
+# stop (TERM) once its work has had its share, which leaves its own clean-up REVOKE_SECS (and
+# CALL_SECS for the request it may be in), and stops it outright (KILL) at CONTROL_SECS (round 127f).
+# A stop to the run while a control works isn't held until the control ends any more: the control is
+# told to stop and settles its own tokens while the run's clean-up runs, which collects its result
 # (control_collect). A control stopped outright, or one with no result, leaves its tokens NOT
 # confirmed and the clean-up INCOMPLETE.
 control_token() { # <command> — 0 if its command worked; its tokens are settled in it and reported here
@@ -2272,65 +2303,316 @@ control_token() { # <command> — 0 if its command worked; its tokens are settle
   [[ -n "$CONTROL_RC" ]] && [[ $((CONTROL_RC & 32)) -eq 0 ]]
 }
 
-# The control and its watchdog (round 110). A wrapper, the process substitution, starts the control
-# as its own job with no pipe (output and errors to /dev/null, fds 3 and 8 closed), says the
-# control's process id, waits for it and says its exit status: two lines, the only ones on the pipe.
-# The wrapper runs no program, only builtins, so it alone holds the pipe's write end; the run reads it
-# on fd 8, and every program the run starts while it is open has fd 8 closed.
+# The control and its keeper (round 127f, owner; round127e-proposal.md). The run sends no signal to
+# the control or its keeper. A wrapper, the process substitution, starts the control as a process
+# substitution of its own, held at a gate (one line on its input; output and errors to /dev/null,
+# fds 3, 7, 8 and 9 closed), and then becomes the keeper (exec, so the control stays its child). The
+# keeper is the control's parent and alone collects it. It signals only the control, only after
+# waitpid with WNOHANG has reported the control as its own child not yet ended, and never once any
+# call has collected it; it never stops (STOP) a process. Number signalling is not gone: it is
+# restricted to the keeper's uncollected direct child. Processes the control started are not
+# signalled here: after the control is stopped outright they may go on, including a GitHub request
+# already started (an open limit, NOT accepted for live use), and the run says so. The keeper's lines,
+# the only ones on the pipe, say what it did, never more (control_notes). The run reads them on fd 8,
+# and every program the run starts while it is open has fds 7, 8 and 9 closed. The control ends with
+# the exit builtin: bash 3.2 runs a process substitution's EXIT trap (control_exit) only through it,
+# never at its natural end (round 127f, scratch check). It holds HUP, INT and TERM (defer_signals)
+# before it reads the gate, so a stop its keeper passes on as soon as the gate opens is acted on once
+# its own traps are set (resume_signals), never lost to the default action. Before the gate it also
+# closes every other descriptor it inherited, whatever its number (close_inherited: the run's own, a
+# copy bash keeps of a redirected call's output, any its caller passed), then checks 0 is the gate and
+# 1 and 2 /dev/null (control_channels); if either fails it exits 125 having run nothing (round 127f,
+# owner). What it starts then gets only those three. No comment goes inside the substitutions: bash 3.2
+# misreads a quote in one there.
 control_start() { # <command…>
-  local stop_in=$((CONTROL_SECS - REVOKE_SECS - CALL_SECS - 5)) line="" kids
+  local stop_in=$((CONTROL_SECS - REVOKE_SECS - CALL_SECS - 5)) line=""
   CONTROL_END=$(($(date +%s) + CONTROL_SECS - 5))
-  CONTROL_END_S=$((SECONDS + CONTROL_SECS - 5)) CONTROL_TOLD_AT_S=$((SECONDS + stop_in))
-  CONTROL_RC="" CONTROL_WATCH="" CONTROL_TOLD="" CONTROL_PID="" CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_KILLED=""
-  CONTROL_GONE=""
+  CONTROL_END_S=$((SECONDS + CONTROL_SECS - 5))
+  CONTROL_RC="" CONTROL_TOLD="" CONTROL_PID="" CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_ASKED="" CONTROL_GONE=""
+  CONTROL_WRAP=""
   CONTROL_MINTED_AT=$MINTED
+  if ! control_pipes; then
+    CONTROL_PARTIAL=1
+    say "note: no request pipe could be made for $CONTROL_NAME: it was not run"
+    return 0
+  fi
   # shellcheck disable=SC2030 # the wrapper's own variables, in its subshell
   exec 8< <(
-    (
+    exec 6> >(
+      exec >/dev/null 2>&1 3>&- 7>&- 8<&- 9>&-
+      defer_signals
+      close_inherited || exit 125
+      control_channels || exit 125
+      IFS= read -r line || exit 125
+      exec </dev/null
       control_begin "$CONTROL_NAME"
       trap control_exit EXIT
       resume_signals
       "$@"
-    ) >/dev/null 2>&1 </dev/null 3>&- 8<&- &
+      exit
+    )
     c=$!
-    # Started first, so the control keeps its own signals; the wrapper itself ignores them.
     trap '' HUP INT TERM
-    echo "CONTROL $CONTROL_NAME pid $c"
-    rc=0
-    wait "$c" || rc=$?
-    echo "CONTROL $CONTROL_NAME status $rc"
+    exec /usr/bin/env -i "$KEEP_PERL" -e "$CONTROL_KEEPER" -- "$CONTROL_NAME" "$c" "$CONTROL_REQ/$CONTROL_NAME.term" \
+      "$CONTROL_REQ/$CONTROL_NAME.kill" "$stop_in" "$CONTROL_SECS" "$CONTROL_TRACE"
   )
   CONTROL_WRAP=$!
-  # The process id only from a whole line (round 127), and used only if it names the wrapper's one
-  # child, the control: a line that names another process is no result; once the control has ended
-  # (no child), none is used. Only a process id used here is ever told to stop or stopped.
+  # The process id only from a whole line (round 127), the keeper's first once it has found the
+  # control its own child and its request pipes the run's own: anything else is no result.
   control_line 5
   line="$CL_LINE"
   if [[ $CL_RC -eq 0 && "$line" =~ ^CONTROL\ $CONTROL_NAME\ pid\ ([0-9]+)$ ]]; then
     CONTROL_PID="${BASH_REMATCH[1]}"
   else
     CONTROL_LINES="$line"$'\n' CONTROL_PARTIAL=1
-    return 0
   fi
-  kids="$(pgrep -P "$CONTROL_WRAP" 2>/dev/null 3>&- 8<&-)"
-  if [[ "$kids" != "$CONTROL_PID" ]]; then
-    [[ -z "$kids" ]] || CONTROL_PARTIAL=1
-    CONTROL_PID=""
-    return 0
-  fi
-  # Told to stop (TERM) once its work has had its share; stopped outright (status 11) at its limit.
-  (
-    trap '' HUP INT TERM
-    /bin/sleep "$stop_in"
-    kill -0 "$CONTROL_PID" 2>/dev/null || exit 0
-    kill -TERM "$CONTROL_PID" 2>/dev/null
-    /bin/sleep $((REVOKE_SECS + CALL_SECS + 5))
-    kill -0 "$CONTROL_PID" 2>/dev/null || exit 0
-    kill_tree "$CONTROL_PID"
-    exit 11
-  ) </dev/null >/dev/null 2>&1 3>&- 8<&- &
-  CONTROL_WATCH=$!
 }
+
+# A control's two request pipes (round 127f), in CONTROL_REQ, a private folder made once per run (mode
+# 700, never deleted, outside WORK): <id>.term and <id>.kill, made with mkfifo, mode 600, each opened
+# read-write (which never waits) on fd 7 or 9 only once it is found a named pipe and no symbolic link.
+# A request is the run CLOSING its end (control_ask): never a write, so it never waits, whether the
+# pipe is full, empty or has no reader. The keeper sees it once every write end is closed: another
+# holder can delay a request, not make one. Replacement before the open is a same-user limit (open).
+control_pipes() {
+  local p
+  if [[ -z "$CONTROL_REQ" ]]; then
+    CONTROL_REQ="$(mktemp -d "/private/tmp/frg26-req.XXXXXX" 3>&- 7>&- 8<&- 9>&-)" || CONTROL_REQ=""
+    [[ -n "$CONTROL_REQ" && -d "$CONTROL_REQ" && ! -L "$CONTROL_REQ" ]] || return 1
+  fi
+  for p in term kill; do
+    /usr/bin/mkfifo -m 600 "$CONTROL_REQ/$CONTROL_NAME.$p" 3>&- 7>&- 8<&- 9>&- || return 1
+  done
+  p="$CONTROL_REQ/$CONTROL_NAME.term"
+  [[ -p "$p" && ! -L "$p" ]] || return 1
+  exec 7<>"$p" || return 1
+  p="$CONTROL_REQ/$CONTROL_NAME.kill"
+  if [[ -p "$p" && ! -L "$p" ]] && exec 9<>"$p"; then return 0; fi
+  exec 7>&-
+  return 1
+}
+
+# A request to the keeper (round 127f): the run closes its end of that pipe, once.
+control_ask() { # term | kill
+  [[ -n "$CONTROL_WRAP" && " $CONTROL_ASKED " != *" $1 "* ]] || return 0
+  if [[ "$1" == kill ]]; then exec 9>&-; else exec 7>&-; fi
+  CONTROL_ASKED="$CONTROL_ASKED $1"
+}
+
+# The keeper (round 127f, owner; round127e-proposal.md sections 4-7), KEEP_PERL with an empty
+# environment and only perl's own modules. Its arguments: the control's name and number, the two
+# request pipes, when to send TERM and KILL (seconds from its own start, on the monotonic clock), and a
+# trace folder (tests only; empty in a real run). Inherited: fd 1, the run's pipe; fd 6, the gate's
+# write end; fds 7 and 9, the run's own ends of the request pipes. In order, it:
+# - closes every other descriptor it inherited, before it opens anything (round 127f, owner): bash keeps
+#   the gate's process-substitution descriptor (63) open, and while the keeper held it the control never
+#   saw the gate shut. /dev/fd lists them, whatever their numbers, and is read again once they are
+#   closed: if it can't be read, a close fails or one is still listed, the gate is never opened (failed
+#   descriptors);
+# - before it would open the gate (below), checks fd 6 is its write end, an unnamed pipe open write-only
+#   (failed gate if not, the gate closed with no line);
+# - ignores HUP, INT, TERM and PIPE, and writes one byte to a pipe of its own on CHLD: it never collects
+#   there;
+# - asks waitpid(control, WNOHANG): 0, its own child not yet ended; the control's number, ended, and
+#   this call collects it (its end is said, and nothing is signalled after); -1, not its child or
+#   already collected: lost, nothing signalled (EINTR: asked again);
+# - opens each request pipe by name, read-only, non-blocking and never through a link, and checks with
+#   fstat that it and the inherited end are both named pipes, the same one (device and inode), owned
+#   by its own user, mode 600; it then closes the inherited end. If either fails: failed request-pipe,
+#   and the gate is closed with no line, so the control exits 125 having run nothing;
+# - says the control's number and opens the gate;
+# - then waits, a second at a time at most, for the control's end, a request (a pipe's end of file)
+#   or a deadline: TERM at <stop_in>, KILL at <kill_at>, each only after the check above found its own
+#   child not yet ended; once KILL is sent it waits 5s more for the end, then says unended. Each
+#   round reads at most 64 bytes of its own pipe and 512 of each request pipe, and the deadlines are
+#   checked first every time, so bytes written into a request pipe (counted, never acted on) can't
+#   hold them back. It writes at most a dozen short lines, so its writes never wait on the run.
+# - an error inside: failed internal, then KILL to the control if not yet collected.
+# Its lines: pid, asked, sent, stray (a count), ended, status (an exit code, or 128 + the signal),
+# lost, failed, unended; each "CONTROL <id> …".
+# Hold points (tests only: none without a trace folder): the keeper waits at a named point until the
+# test writes a byte to that point's pipe. A signal (the control's CHLD) doesn't end the wait: it is
+# resumed, the CHLD byte left for the loop; the wait never lasts beyond 30s ("unheld" in the trace).
+# shellcheck disable=SC2016 # perl's own $, never bash's
+readonly CONTROL_KEEPER='
+use strict;
+use warnings;
+use POSIX qw(WNOHANG EINTR O_RDONLY O_NONBLOCK WIFEXITED WEXITSTATUS WIFSIGNALED WTERMSIG);
+use Fcntl qw(S_ISFIFO S_IMODE O_NOFOLLOW F_GETFL F_SETFL O_ACCMODE O_WRONLY);
+use Time::HiRes qw(clock_gettime CLOCK_MONOTONIC);
+my ($id, $c, $tp, $kp, $stop_in, $kill_at, $trace) = @ARGV;
+exit 64 unless @ARGV == 7 && $id =~ /\Acontrol[0-9]{1,4}\z/ && $c =~ /\A[1-9][0-9]{0,9}\z/
+  && $stop_in =~ /\A[0-9]{1,5}\z/ && $kill_at =~ /\A[1-9][0-9]{0,5}\z/ && $stop_in < $kill_at;
+my %keep = map { $_ => 1 } 0, 1, 2, 6, 7, 9;
+sub fds {
+  opendir(my $d, "/dev/fd") or return;
+  my $own = fileno($d);
+  my @n = readdir($d);
+  closedir($d);
+  return if !defined $own || grep { !/\A(?:[0-9]+|\.|\.\.)\z/ } @n;
+  return [grep { /\A[0-9]+\z/ && $_ != $own } @n];
+}
+my $fds = fds();
+my $fdfail = !$fds;
+for my $f ($fds ? grep { !$keep{$_} } @$fds : ()) { defined POSIX::close($f) or $fdfail = 1 }
+$fds = fds() unless $fdfail;
+$fdfail ||= !$fds || grep { !$keep{$_} } @$fds;
+$SIG{$_} = "IGNORE" for qw(HUP INT TERM PIPE);
+my $t0 = clock_gettime(CLOCK_MONOTONIC);
+sub now { clock_gettime(CLOCK_MONOTONIC) - $t0 }
+my ($tr, %held);
+if ($trace ne "") { open($tr, ">>", "$trace/trace") or exit 65; select((select($tr), $| = 1)[0]) }
+sub trace { print $tr "$_[0]\n" if $tr }
+trace("keeper $$ child $c");
+sub hold {
+  return unless $tr && -p "$trace/hold.$_[0]" && !$held{$_[0]}++;
+  trace("at $_[0]");
+  my ($end, $h, $n) = (now() + 30);
+  local $SIG{ALRM} = sub { };
+  while (1) {
+    alarm(1);
+    last if open($h, "<", "$trace/hold.$_[0]");
+    $h = undef;
+    last if $! != EINTR || now() >= $end;
+  }
+  while ($h) {
+    alarm(1);
+    $n = sysread($h, my $b, 1);
+    last if defined $n || $! != EINTR || now() >= $end;
+  }
+  alarm(0);
+  close($h) if $h;
+  trace((defined $n && $n == 1 ? "released " : "unheld ") . $_[0]);
+}
+sub out { syswrite(STDOUT, "CONTROL $id $_[0]\n"); trace("line $_[0]") }
+pipe(my $sr, my $sw) or exit 65;
+for ($sr, $sw) { my $f = fcntl($_, F_GETFL, 0) or exit 65; fcntl($_, F_SETFL, $f | O_NONBLOCK) or exit 65 }
+$SIG{CHLD} = sub { syswrite($sw, "c") };
+my ($done, $sent_kill_at, %stray, %fh, %sent) = (0, 0);
+sub strays {
+  for my $k (sort keys %stray) { out("stray $k $stray{$k}") if $stray{$k} }
+  %stray = ();
+}
+sub ended {
+  my $s = shift;
+  strays();
+  if (WIFEXITED($s)) { out("ended exit " . WEXITSTATUS($s)); out("status " . WEXITSTATUS($s)) }
+  elsif (WIFSIGNALED($s)) { out("ended signal " . WTERMSIG($s)); out("status " . (128 + WTERMSIG($s))) }
+  else { out("failed wait-status") }
+}
+sub check {
+  while (1) {
+    my $r = waitpid($c, WNOHANG);
+    my ($e, $s) = ($! + 0, ${^CHILD_ERROR_NATIVE});
+    trace("waitpid $r");
+    return 0 if $r == 0;
+    next if $r == -1 && $e == EINTR;
+    $done = 1;
+    if ($r == $c) { ended($s); return 1 }
+    out("lost");
+    return -1;
+  }
+}
+sub signal {
+  my ($sig, $why) = @_;
+  return if $done || $sent{$sig} || $sent{KILL};
+  hold("check-$sig-$why");
+  return if check() != 0;
+  hold("signal-$sig-$why");
+  $sent{$sig} = 1;
+  $sent_kill_at = now() if $sig eq "KILL";
+  my $n = kill($sig, $c);
+  trace("kill $sig $n");
+  out($n ? "sent " . lc($sig) . " $why" : "failed signal");
+}
+sub req {
+  my ($path, $fd) = @_;
+  open(my $inh, "<&=", $fd) or return;
+  my @a = stat($inh);
+  my $r;
+  my $ok = @a && sysopen($r, $path, O_RDONLY | O_NONBLOCK | O_NOFOLLOW);
+  my @b = $ok ? stat($r) : ();
+  $ok = $ok && @b && S_ISFIFO($a[2]) && S_ISFIFO($b[2]) && $a[0] == $b[0] && $a[1] == $b[1] && $b[4] == $>
+    && S_IMODE($b[2]) == 0600;
+  close($inh);
+  return $ok ? $r : undef;
+}
+sub gate {
+  open(my $g, ">&=", 6) or return;
+  my @s = stat($g);
+  my $fl = fcntl($g, F_GETFL, 0);
+  return $g if @s && S_ISFIFO($s[2]) && $s[3] == 0 && $fl && ($fl & O_ACCMODE) == O_WRONLY;
+  close($g);
+  return;
+}
+my $main = eval {
+  hold("own");
+  return 1 if check() != 0;
+  my ($g, $t, $k);
+  if ($fdfail) {
+    out("failed descriptors");
+  } elsif (!($g = gate())) {
+    out("failed gate");
+  } else {
+    $t = req($tp, 7);
+    $k = req($kp, 9);
+    if ($t && $k) {
+      %fh = (term => $t, kill => $k);
+      out("pid $c");
+      syswrite($g, "go\n");
+    } else {
+      out("failed request-pipe");
+    }
+  }
+  if ($g) { close($g) } else { POSIX::close(6) }
+  while (!$done) {
+    my $now = now();
+    if (!$sent{KILL} && $now >= $kill_at) { signal("KILL", "deadline"); next }
+    if (!$sent{TERM} && !$sent{KILL} && $now >= $stop_in) { signal("TERM", "deadline"); next }
+    last if $sent{KILL} && $now - $sent_kill_at >= 5;
+    my $next = $sent{KILL} ? $sent_kill_at + 5 : ($sent{TERM} || $now >= $stop_in) ? $kill_at : $stop_in;
+    my $wait = $next - $now;
+    $wait = 1 if $wait > 1;
+    $wait = 0 if $wait < 0;
+    my $rin = "";
+    vec($rin, fileno($sr), 1) = 1;
+    vec($rin, fileno($_), 1) = 1 for values %fh;
+    my $n = select(my $rout = $rin, undef, undef, $wait);
+    die "select $!\n" if $n < 0 && $! != EINTR;
+    next if $n <= 0;
+    if (vec($rout, fileno($sr), 1)) { sysread($sr, my $b, 64); check(); next }
+    for my $kind (sort keys %fh) {
+      my $h = $fh{$kind};
+      next unless vec($rout, fileno($h), 1);
+      my $got = sysread($h, my $b, 512);
+      next unless defined $got;
+      if ($got > 0) { $stray{$kind} += $got; next }
+      close($h);
+      delete $fh{$kind};
+      out("asked $kind");
+      hold("asked-$kind");
+      signal($kind eq "kill" ? "KILL" : "TERM", "request");
+      last;
+    }
+  }
+  1;
+};
+if (!$main) {
+  trace("error $@");
+  strays();
+  out("failed internal");
+  signal("KILL", "error");
+}
+while (!$done && $sent{KILL} && now() - $sent_kill_at < 5) {
+  my $rin = "";
+  vec($rin, fileno($sr), 1) = 1;
+  select(my $rout = $rin, undef, undef, 0.2);
+  sysread($sr, my $b, 64);
+  check();
+}
+if (!$done) { strays(); out("unended") }
+exit 0;
+'
 
 # 0 once the control's status has come; 1 as soon as a stop comes instead, or if one came while it
 # started. A stop is passed on to the control as it comes; it is acted on within about a second
@@ -2351,9 +2633,9 @@ control_wait() {
   return 0
 }
 
-control_stop() { # <status> — a stop while a control runs: kept, and passed on to the control once
+control_stop() { # <status> — a stop while a control runs: kept, and asked of its keeper once (round 127f)
   DEFERRED_SIG="$1"
-  [[ -n "$CONTROL_TOLD" || -z "$CONTROL_PID" ]] || kill -TERM "$CONTROL_PID" 2>/dev/null
+  [[ -n "$CONTROL_TOLD" ]] || control_ask term
   CONTROL_TOLD=1
 }
 
@@ -2390,10 +2672,11 @@ control_read() { # <cap, in SECONDS> [seconds: the read's own limit, 1 if none]
 # is read in a subshell that ignores HUP, INT and TERM. No trap runs there; a stop is acted on in the
 # run once the subshell has ended, by its read's own limit whatever comes. The subshell sends back the
 # read's status, the line's byte count, the line and an end mark; anything that doesn't agree is a cut
-# line (status 3), its text unused. Builtins only: no program may get fd 8.
+# line (status 3), its text unused. Builtins only: no program may get fd 8. The subshell closes its
+# copies of the request pipes' write ends first (round 127f), so it never holds a request back.
 control_line() { # <seconds> — sets CL_RC (the read's status; 3: cut) and CL_LINE
   local LC_ALL=C got n
-  got="$(trap '' HUP INT TERM; control_line_read "$1")"
+  got="$(trap '' HUP INT TERM; exec 7>&- 9>&-; control_line_read "$1")"
   CL_RC=3 CL_LINE=""
   [[ "$got" == *. ]] || return 0
   got="${got%.}"
@@ -2414,55 +2697,99 @@ control_line_read() { # <seconds> — in control_line's subshell: <status>:<byte
 }
 
 # The control's end and its result: once it has ended, or (in the clean-up) by <cap> at the latest,
-# when it is stopped outright. The result is judged (control_judge) and said.
+# when its keeper is asked to stop it outright (round 127f: the run signals nothing). Its keeper's
+# lines are judged (control_judge) and said (control_notes). Closing the request pipes at the end asks
+# a keeper still there to stop it outright too: the run never leaves a control it no longer reads.
 control_end() { # [cap, in seconds since 1970]
-  local id="$CONTROL_NAME" w cap
-  # Read as well with no process id while nothing has made it no result: a control that had already
-  # ended when control_start looked (round 127). Only a process id control_start used is stopped.
-  if [[ -n "$1" && ( -n "$CONTROL_PID" || -z "$CONTROL_PARTIAL" ) ]]; then
-    cap=$((SECONDS + $1 - $(date +%s 3>&- 8<&-)))
+  local id="$CONTROL_NAME" cap
+  if [[ -n "$1" && -n "$CONTROL_WRAP" ]]; then
+    cap=$((SECONDS + $1 - $(date +%s 3>&- 7>&- 8<&- 9>&-)))
     while control_read "$cap" $((cap - SECONDS > 1 ? cap - SECONDS : 1)); do :; done
-    if [[ -n "$CONTROL_PID" && "$CONTROL_LINES" != *"CONTROL $id status "* ]] && kill -0 "$CONTROL_PID" 2>/dev/null; then
-      kill_tree "$CONTROL_PID"
-      CONTROL_KILLED=1
+    if [[ "$CONTROL_LINES" != *"CONTROL $id status "* ]]; then
+      control_ask kill
       while control_read $((SECONDS + 3)) 3; do :; done
     fi
   fi
-  if [[ -n "$CONTROL_WATCH" ]]; then
-    if kill -0 "$CONTROL_WATCH" 2>/dev/null; then
-      kill_tree "$CONTROL_WATCH"
-      wait "$CONTROL_WATCH" 2>/dev/null
-    else
-      w=0
-      wait "$CONTROL_WATCH" 2>/dev/null || w=$?
-      [[ $w -ne 11 ]] || CONTROL_KILLED=1
-    fi
-  fi
-  if kill -0 "$CONTROL_WRAP" 2>/dev/null; then kill_tree "$CONTROL_WRAP"; fi
-  exec 8<&-
-  CONTROL_PID="" CONTROL_WATCH="" CONTROL_UNREC=""
+  exec 7>&- 8<&- 9>&-
+  CONTROL_UNREC=""
   control_judge "$id"
-  if [[ -n "$CONTROL_KILLED" ]]; then say "note: $id did not end in time and was stopped outright, before it could report"; fi
-  if [[ -n "$CONTROL_RC" && $((CONTROL_RC & 32)) -ne 0 && -z "$CONTROL_TOLD" && $SECONDS -ge $CONTROL_TOLD_AT_S ]]; then
-    say "note: $id's work took longer than its share of its ${CONTROL_SECS}s: it was told to stop"
-  fi
+  control_notes "$id"
+  CONTROL_PID="" CONTROL_WRAP=""
   if [[ " $CONTROL_PENDING " == *" $id "* ]]; then
     say "note: $id ended without reporting on its tokens: any it holds is NOT confirmed revoked"
   fi
 }
 
-# A control's result comes only from its wrapper's one line after the process id: its status,
-# whole, with control_exit's marker (64) and bits that agree (not every token confirmed only if it was
-# issued one). Anything else (a cut line, another line, a status without the marker, a signal's,
-# another control's, nothing) is no result: the control stays pending, its tokens NOT confirmed, the
-# clean-up INCOMPLETE (owner, 2026-11-25). Its token is named as request_token names it:
-# <id>-token<MINTED+1>.
+# What a control's keeper's lines say, and never more (round 127f): "told to stop" is a TERM sent;
+# "stopped outright" needs both its KILL sent and its end by signal 9; with no end line it may still be
+# running. A request the run made that its keeper didn't confirm is said, as are bytes written into a
+# request pipe (counted only). After a KILL, what the control started may go on (an open limit).
+control_notes() { # <id> — from CONTROL_LINES, CONTROL_ASKED, CONTROL_PID
+  local id="$1" rest="$CONTROL_LINES" l sent="" asked="" ended="" lost="" k s
+  while [[ -n "$rest" ]]; do
+    l="${rest%%$'\n'*}"
+    if [[ "$rest" == *$'\n'* ]]; then rest="${rest#*$'\n'}"; else rest=""; fi
+    case "$l" in
+      "CONTROL $id sent "*) sent="$sent ${l#"CONTROL $id sent "}" ;;
+      "CONTROL $id asked "*) asked="$asked ${l#"CONTROL $id asked "}" ;;
+      "CONTROL $id ended "*) ended="${l#"CONTROL $id ended "}" ;;
+      "CONTROL $id stray "*) s="${l#"CONTROL $id stray "}"
+        say "note: unexpected data on $id's ${s%% *} request pipe (${s#* } bytes), ignored" ;;
+      "CONTROL $id lost") lost=1
+        say "note: $id's keeper found it was not its own child, or already collected: nothing was signalled" ;;
+      "CONTROL $id failed "*) say "note: $id's keeper failed (${l#"CONTROL $id failed "}): no result" ;;
+    esac
+  done
+  if [[ "$sent" == *" term deadline"* ]]; then say "note: $id's work took longer than its share of its ${CONTROL_SECS}s: it was told to stop (TERM sent)"; fi
+  if [[ "$sent" == *" term request"* ]]; then say "note: $id was told to stop as the run stopped (TERM sent)"; fi
+  if [[ "$sent" == *" kill "* && -n "$ended" && "$ended" != "signal 9" ]]; then
+    say "note: $id was sent KILL; its end was not by that signal ($ended)"
+  elif [[ "$sent" == *" kill "* ]]; then
+    if [[ "$ended" == "signal 9" ]]; then
+      say "note: $id did not end in time and was stopped outright, before it could report"
+    else
+      say "note: $id was sent KILL and did not report an end: it may still be running"
+    fi
+    say "note: what $id started is not stopped here: a GitHub request of its already started (a token's issue or revocation) may still reach GitHub after this clean-up, and its answer, which may hold a token, may be written to the work folder ${WORK:-(none)} (an open limit, not accepted)"
+  elif [[ -n "$CONTROL_PID" && -z "$ended$lost" ]]; then
+    say "note: $id's keeper did not report its end: $id may still be running"
+  fi
+  for k in $CONTROL_ASKED; do
+    [[ " $asked " == *" $k "* ]] || say "note: a stop ($k) was asked of $id; its keeper did not confirm receiving it"
+  done
+  if [[ -n "$asked" && -z "$sent" ]]; then
+    if [[ -n "$ended" ]]; then say "note: a stop was received after $id had ended"; else say "note: a stop was received by $id's keeper, not acted on"; fi
+  fi
+}
+
+# A control's result comes only from its keeper's lines after the process id (round 127f): each whole
+# and one it writes, its status last, once, after the end line it agrees with if there is one, with
+# control_exit's marker (64) and bits that agree (not every token confirmed only if it was issued
+# one), and no lost, failed or unended line. Anything else (a cut line, another line, a status without
+# the marker, a signal's, another control's, nothing) is no result: the control stays pending, its
+# tokens NOT confirmed, the clean-up INCOMPLETE (owner, 2026-11-25). Its token is named as
+# request_token names it: <id>-token<MINTED+1>.
 control_judge() { # <id> — from CONTROL_LINES, CONTROL_PARTIAL, CONTROL_MINTED_AT
-  local id="$1" l="${CONTROL_LINES%$'\n'}" s label p
+  local id="$1" all="${CONTROL_LINES%$'\n'}" l rest s label p prev="" ended=""
   CONTROL_RC=""
-  [[ -z "$CONTROL_PARTIAL" && "$CONTROL_LINES" == "$l"$'\n' && "$l" != *$'\n'* ]] || return 0
-  [[ "$l" =~ ^CONTROL\ $id\ status\ ([0-9]+)$ ]] || return 0
+  [[ -z "$CONTROL_PARTIAL" && -n "$all" && "$CONTROL_LINES" == "$all"$'\n' ]] || return 0
+  rest="$all"
+  while :; do
+    l="${rest%%$'\n'*}"
+    [[ "$l" =~ ^CONTROL\ $id\ (asked\ (term|kill)|sent\ (term|kill)\ (request|deadline|error)|stray\ (term|kill)\ [1-9][0-9]{0,9}|ended\ (exit|signal)\ (0|[1-9][0-9]{0,2})|status\ (0|[1-9][0-9]{0,2}))$ ]] || return 0
+    [[ "$rest" == *$'\n'* ]] || break
+    prev="$l"
+    rest="${rest#*$'\n'}"
+  done
+  [[ "$l" =~ ^CONTROL\ $id\ status\ (0|[1-9][0-9]{0,2})$ && "$all" != *"CONTROL $id status "*$'\n'* ]] || return 0
   s="${BASH_REMATCH[1]}"
+  [[ "$all" != *"CONTROL $id ended "*"CONTROL $id ended "* ]] || return 0
+  if [[ "$all" == *"CONTROL $id ended "* ]]; then
+    [[ "$prev" =~ ^CONTROL\ $id\ ended\ (exit|signal)\ (0|[1-9][0-9]{0,2})$ ]] || return 0
+    ended="${BASH_REMATCH[2]}"
+    [[ "${BASH_REMATCH[1]}" == exit ]] || ended=$((128 + ended))
+    [[ "$ended" == "$s" ]] || return 0
+  fi
   [[ $s -lt 128 && $((s & 64)) -ne 0 ]] || return 0
   [[ $((s & 16)) -ne 0 || $((s & 1)) -ne 0 ]] || return 0
   CONTROL_RC="$s"
