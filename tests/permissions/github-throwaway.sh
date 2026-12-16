@@ -2634,6 +2634,9 @@ control_wait() {
   [[ -z "$DEFERRED_SIG" ]] || control_stop "$DEFERRED_SIG"
   while :; do
     [[ -z "$DEFERRED_SIG" ]] || return 1
+    # Round 128 (review round 114's SEC-4): a second's read is started only with two seconds left, so it ends
+    # before the cap (as control_until's).
+    ((SECONDS + 1 < CONTROL_END_S + 10)) || break
     control_read $((CONTROL_END_S + 10)) || break
   done
   trap 'DEFERRED_SIG=129' HUP
@@ -2788,8 +2791,9 @@ control_notes() { # <id> — from CONTROL_LINES, CONTROL_ASKED, CONTROL_PID
       say "note: $id was sent KILL and did not report an end: it may still be running"
     fi
     say "note: what $id started is not stopped here: a GitHub request of its already started (a token's issue or revocation) may still reach GitHub after this clean-up, and its answer, which may hold a token, may be written to the work folder ${WORK:-(none)} (an open limit, not accepted)"
-  elif [[ -n "$CONTROL_PID$CONTROL_WRAP" && -z "$ended$lost" ]]; then
-    # Round 127g: whenever it was started, its number confirmed or not.
+  elif [[ -n "$CONTROL_PID$CONTROL_WRAP$lost" && -z "$ended" ]]; then
+    # Round 127g: whenever it was started, its number confirmed or not. Round 128 (review round 114's
+    # SEC-2): lost too, which is no end seen.
     say "note: $id's keeper did not report its end: $id may still be running"
   fi
   for k in $CONTROL_ASKED; do

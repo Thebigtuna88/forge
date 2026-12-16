@@ -5972,17 +5972,21 @@ keeper_start_fails() { # <case name> <why>
   assert_contains "$(cat "$T_TMP/out")" "control1's keeper failed ($2): no result" "$1"
   assert_contains "$(cat "$T_TMP/out")" "control1 was stopped outright at its start, before its command ran" "$1"
 }
+# A running control1, pending, with its request pipes; its keeper is the test's stand-in.
+stand_in_control() {
+  CONTROL_NAME=control1 CONTROLS=1 MINTED=0 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED=""
+  CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_ASKED="" CONTROL_GONE="" CONTROL_PID="" CONTROL_TOLD="" CONTROL_RC=""
+  UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" DEFERRED_SIG="" CONTROL_MINTED_AT=0
+  WORK="$T_TMP/work"
+  mkdir -p "$WORK"
+  control_pipes || _t_fail "no request pipes"
+}
 # Round 127g (owner, C1): a stand-in for a keeper that writes, without end, a line that is not a status, on
 # fd 8: from the start ("now"), or only once the run has closed its end of the kill pipe ("after-kill": it
 # holds that pipe's read end and waits for its end of file, so it starts on the run's request, never on a
 # timer). CONTROL_WRAP is its number; the test ends it (end_helper).
 flood_keeper() { # now | after-kill
-  CONTROL_NAME=control1 CONTROLS=1 MINTED=0 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED=""
-  CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_ASKED="" CONTROL_GONE="" CONTROL_PID="" CONTROL_TOLD="" CONTROL_RC=""
-  UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" DEFERRED_SIG=""
-  WORK="$T_TMP/work"
-  mkdir -p "$WORK"
-  control_pipes || _t_fail "no request pipes"
+  stand_in_control
   # 7 and 9 closed before perl starts, not on its exec line: bash 3.2 would keep a copy of 9 on 10 for it,
   # and the kill pipe would never end. Its end is told as the keeper tells it (non-blocking, a read of 0).
   # shellcheck disable=SC2016 # perl's own $
@@ -5992,6 +5996,36 @@ flood_keeper() { # now | after-kill
       while (1) { my $n = sysread($k, my $b, 64); last if defined $n && $n == 0; select(undef, undef, undef, 0.05) }
     }
     while (1) { print "CONTROL control1 sent term deadline\n" or exit 0; select(undef, undef, undef, 0.1) }' "$1" "$CONTROL_REQ/control1.kill")
+  CONTROL_WRAP=$!
+}
+# Round 128 (owner, review round 114's C1/SEC-1): a stand-in for a keeper whose control reports <seconds> after its
+# start, its token confirmed revoked (status 81), unless the run asks the KILL first (the end of the kill
+# pipe, read as flood_keeper reads it): then it writes, at once, what a keeper writes for that KILL sent and
+# the control's end by it (no result), and the time of the request (seconds since 1970) to $T_TMP/kill-at.
+late_keeper() { # <seconds>
+  stand_in_control
+  rm -f "$T_TMP/kill-at"
+  # shellcheck disable=SC2016 # perl's own $
+  exec 8< <(exec 7>&- 9>&-; exec /usr/bin/perl -MFcntl -MTime::HiRes=time -e '$| = 1; my ($after, $kill, $at) = @ARGV;
+    sysopen(my $k, $kill, O_RDONLY | O_NONBLOCK) or die "kill pipe: $!";
+    my $end = time + $after;
+    while (time < $end) {
+      my $n = sysread($k, my $b, 64);
+      if (defined $n && $n == 0) {
+        open(my $f, ">", $at) or die "$at: $!"; print $f int(time), "\n"; close($f);
+        print "CONTROL control1 asked kill\nCONTROL control1 sent kill request\nCONTROL control1 ended signal 9\nCONTROL control1 status 137\n";
+        exit 0;
+      }
+      select(undef, undef, undef, 0.05);
+    }
+    print "CONTROL control1 ended exit 81\nCONTROL control1 status 81\n"' "$1" "$CONTROL_REQ/control1.kill" "$T_TMP/kill-at")
+  CONTROL_WRAP=$!
+}
+# Round 128 (owner, review round 114's SEC-2): a stand-in for a keeper whose waitpid found its control not its own,
+# or already collected: it says lost and leaves, the control's end never seen.
+lost_keeper() {
+  stand_in_control
+  exec 8< <(exec 7>&- 9>&-; printf 'CONTROL control1 lost\n')
   CONTROL_WRAP=$!
 }
 # Runs <wait…> (control_end or control_wait) in a subshell; the test's own copies of 7, 8 and 9 are closed
@@ -6699,7 +6733,9 @@ test_what_the_run_says_comes_only_from_its_keepers_lines() {
     "received, not acted on|asked kill|kill|1|a stop was received by control1's keeper, not acted on|stopped" \
     "bytes in a request pipe|stray term 7;ended exit 80;status 80|||unexpected data on control1's term request pipe (7 bytes), ignored|@" \
     "bytes in the kill pipe|stray kill 9;ended exit 80;status 80|||unexpected data on control1's kill request pipe (9 bytes), ignored|@" \
-    "not its own child|lost||1|control1's keeper found it was not its own child|may still be running" \
+    "not its own child|lost||1|control1's keeper found it was not its own child|stopped" \
+    "not its own child: not an end (round 128)|lost||1|control1's keeper did not report its end: control1 may still be running|stopped" \
+    "not its own child, its number not confirmed (round 128)|lost|||control1's keeper did not report its end: control1 may still be running|stopped" \
     "a failure|failed request-pipe;sent kill startup;ended signal 9;status 137|||control1's keeper failed (request-pipe): no result|may still be running" \
     "no end line|||1|control1's keeper did not report its end: control1 may still be running|stopped"; do
     IFS='|' read -r name lines asked pid want unwanted <<<"$case"
@@ -6781,6 +6817,112 @@ test_lines_never_extend_a_controls_wait() {
   ((t - start <= 6)) || _t_fail "control_wait returned $((t - start))s after its start, its cap 5s"
   assert_eq "$asked" "" "the stops asked"
   ((n >= 10)) || _t_fail "the stand-in's lines kept: $n"
+}
+
+# Round 128 (owner, review round 114's C1/SEC-1): the clean-up keeps CONTROL_KILL_WAIT of its cap for the control's
+# end after its KILL, so the KILL is asked that long before the cap. The owner accepts, for this stage 1
+# sequence, that a control which would have reported within that time loses its result: the clean-up
+# INCOMPLETE, its token NOT confirmed. Each side of that boundary, with a cap 14s ahead (the KILL asked
+# about 6s in; SECONDS and read's limit are whole seconds, so not tested closer to it): a report due 2s in
+# is a result; one due 10s in, inside the cap, is not. Two timings only: no proof of when real controls end.
+c1_end_and_summary() { # <cap> — in bounded_wait's subshell: the wait, then the clean-up's last line
+  control_end "$1"
+  cleanup_summary || true
+}
+test_a_controls_report_before_the_kill_reserve_is_its_result() {
+  local start cap t asked rc pending n out
+  short_copy
+  late_keeper 2
+  start=$(date +%s)
+  cap=$((start + 14))
+  bounded_wait 30 c1_end_and_summary "$cap"
+  end_helper "$CONTROL_WRAP" "the stand-in"
+  [[ -s "$T_TMP/done" ]] || return 0
+  IFS='|' read -r t asked rc pending n <"$T_TMP/done"
+  ((t - start <= 5)) || _t_fail "control_end returned $((t - start))s after its start, the report due 2s in"
+  assert_eq "$asked" "" "the stops asked"
+  assert_eq "$rc" "81" "the result"
+  assert_eq "${pending// /}" "" "the controls pending"
+  [[ ! -e "$T_TMP/kill-at" ]] || _t_fail "the KILL was asked: $(cat "$T_TMP/kill-at")"
+  out="$(cat "$T_TMP/out")"
+  assert_contains "$out" "CLEANUP DONE: tokens confirmed revoked (HTTP 401): control1-token1; NOT confirmed: none; nothing left undone"
+  assert_not_contains "$out" "NOT confirmed revoked"
+}
+test_a_controls_report_due_within_the_kill_reserve_is_lost_and_incomplete() {
+  local start cap t asked rc pending n out k
+  short_copy
+  late_keeper 10
+  start=$(date +%s)
+  cap=$((start + 14))
+  bounded_wait 30 c1_end_and_summary "$cap"
+  end_helper "$CONTROL_WRAP" "the stand-in"
+  [[ -s "$T_TMP/done" ]] || return 0
+  IFS='|' read -r t asked rc pending n <"$T_TMP/done"
+  ((t < cap)) || _t_fail "control_end returned at $t, its cap $cap"
+  k="$(cat "$T_TMP/kill-at" 2>/dev/null)"
+  if ! [[ "$k" =~ ^[0-9]+$ ]] || ((k - start < 4 || k - start > 7)); then
+    _t_fail "the KILL asked at [${k:-never}], start $start, cap $cap: not about 8s before the cap"
+  fi
+  assert_eq "$asked" " kill" "the stops asked"
+  assert_eq "$rc" "" "a result"
+  assert_eq "$pending" " control1" "the controls pending"
+  out="$(cat "$T_TMP/out")"
+  assert_contains "$out" "control1 did not end in time and was stopped outright, before it could report"
+  assert_contains "$out" "control1 ended without reporting on its tokens: any it holds is NOT confirmed revoked"
+  assert_contains "$out" "CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): none; NOT confirmed: control1 (no result);"
+  assert_not_contains "$out" "control1-token1"
+}
+
+# Round 128 (owner, review round 114's SEC-4): the run's own wait never starts a read that could end past its cap,
+# with lines coming all the time or none. Its reads are replaced here by one that records when it began (the
+# shell's SECONDS) and its limit, then gives a line that is not a status after 0.1s, or nothing after its
+# whole limit; each must end before the cap: begun + limit < cap. A 1s read begun in the cap's last second
+# fails it. Its cap 3s ahead.
+test_a_controls_wait_starts_no_read_that_could_end_past_its_cap() {
+  local mode keep cap s l bad
+  short_copy
+  stand_in_control
+  /bin/sleep 30 &
+  keep=$!
+  for mode in lines silent; do
+    : >"$T_TMP/reads"
+    if [[ "$mode" == lines ]]; then
+      control_line() { printf '%s %s\n' "$SECONDS" "$1" >>"$T_TMP/reads"; /bin/sleep 0.1; CL_RC=0 CL_LINE="CONTROL control1 sent term deadline"; }
+    else
+      control_line() { printf '%s %s\n' "$SECONDS" "$1" >>"$T_TMP/reads"; /bin/sleep "$1"; CL_RC=1 CL_LINE=""; }
+    fi
+    CONTROL_WRAP=$keep CONTROL_LINES="" CONTROL_GONE="" DEFERRED_SIG=""
+    CONTROL_END_S=$((SECONDS - 7))
+    cap=$((CONTROL_END_S + 10))
+    bounded_wait 15 control_wait
+    [[ -s "$T_TMP/reads" ]] || _t_fail "$mode: no read was made"
+    bad=""
+    while read -r s l; do ((s + l < cap)) || bad="$bad [begun $s, limit $l]"; done <"$T_TMP/reads"
+    assert_eq "$bad" "" "$mode: reads that could end past the cap ($cap)"
+  done
+  end_helper "$keep" "the test's sleep"
+}
+
+# Round 128 (owner, review round 114's SEC-2): a keeper that says lost has not seen its control end. Its lines,
+# whole, are no result: the control said to be possibly still running, its token NOT confirmed, the clean-up
+# INCOMPLETE.
+test_a_lost_control_may_still_be_running() {
+  local out t asked rc pending n
+  short_copy
+  lost_keeper
+  CONTROL_END_S=$((SECONDS - 7))
+  lost_wait() { control_wait; control_end ""; cleanup_summary || true; }
+  bounded_wait 20 lost_wait
+  [[ -s "$T_TMP/done" ]] || return 0
+  IFS='|' read -r t asked rc pending n <"$T_TMP/done"
+  assert_eq "$rc" "" "a result"
+  assert_eq "$pending" " control1" "the controls pending"
+  out="$(cat "$T_TMP/out")"
+  assert_contains "$out" "control1's keeper found it was not its own child, or already collected: nothing was signalled"
+  assert_contains "$out" "control1 may still be running"
+  assert_contains "$out" "control1 ended without reporting on its tokens: any it holds is NOT confirmed revoked"
+  assert_contains "$out" "CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): none; NOT confirmed: control1 (no result);"
+  assert_not_contains "$out" "stopped"
 }
 
 # Round 127g (owner, SEC-1): the KILL sent is told apart from the control's end. In a copy whose keeper's
