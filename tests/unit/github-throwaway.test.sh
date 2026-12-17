@@ -3228,35 +3228,106 @@ test_a9_and_e1_controls_run_in_the_steps_own_shell() {
   [[ -n "${CHECKED_READER:-}" ]] || _t_fail "the checked reader of ordinary answers is gone"
 }
 
-# Round 132: the try forms say what failed in TRY_WHY with the words their wrappers stop with, and their
-# wrappers stop the step with exactly those words (exit 2): a token carrying more than was asked (revoked
-# first), a refused request, a missing key file.
-test_the_try_forms_say_what_their_wrappers_stop_with() {
-  local case name answer out rc why
-  load
-  end_stand_in_run
-  WORK="$T_TMP/work"
-  mkdir -p "$WORK"
-  INSTALLATION_ID=77
-  app_gh() { :; }
-  for case in "more than was asked|201|{\"token\":\"$(fake_token)\",\"repository_selection\":\"selected\",\"permissions\":{\"administration\":\"write\"},\"repositories\":[{\"full_name\":\"$REPO\"}]}" \
-    "refused|403|{\"message\":\"Forbidden\"}"; do
-    IFS='|' read -r name rc answer <<<"$case"
-    printf '%s\n%s\n' "$rc" "$answer" >"$T_TMP/answer"
-    jwt_call() { LAST_HTTP="$(sed -n 1p "$T_TMP/answer")"; LAST_OUT="$(sed -n 2p "$T_TMP/answer")"; [[ "$LAST_HTTP" =~ ^2 ]]; }
-    why="$(mint_token_try >/dev/null 2>&1; echo "status $? $TRY_WHY")"
-    rc=0; out="$(mint_token 2>&1)" || rc=$?
-    assert_exit 2 "$rc" "$name: mint_token stops"
-    assert_contains "$why" "status 1 " "$name: mint_token_try's status"
-    assert_eq "$out" "github-throwaway: ${why#status 1 }" "$name: the same words"
+# Round 133 (owner; review round 118's C3): each wrapper stops (exit 2) with the words it stopped with at dd94265,
+# written here as fixed text (dd94265's script, evidence 323), never read from the code under test. Where those
+# words went on with GitHub's own text, only the fixed part before it is checked: that text is not kept on purpose.
+test_the_wrappers_stop_with_the_words_of_dd94265() {
+  local case name fn want how out rc
+  for case in "a missing secrets file|load_app|missing file <T_TMP>/no-such-secrets|whole" \
+    "an app id not a number|load_app|APP_ID is missing or not a number|whole" \
+    "a suspended installation|need_app_identity|the app's installation is suspended|whole" \
+    "not only selected repositories|need_app_identity|the installation must use \"Only select repositories\"|whole" \
+    "a refused token request|mint_token|GitHub refused the token request (HTTP 403): |start" \
+    "a token carrying more|mint_token|the token GitHub issued carries more than was asked (permissions |start" \
+    "an installation reaching more|need_installation_scope|the app must be installed on Thebigtuna88/forge-frg26-throwaway only (it reaches: |start"; do
+    IFS='|' read -r name fn want how <<<"$case"
+    held_stubs
+    want="${want//<T_TMP>/$T_TMP}"
+    make_jwt_try() { JWT=jwt.stand-in.value; }
+    INSTALLATION_ID=77 APP_ID=123456
+    WC_SUSPENDED="" WC_SELECTION=selected WC_HTTP=201 WC_PERMS="$WANT_PERMS"
+    case "$name" in
+      "a missing secrets file") SECRETS="$T_TMP/no-such-secrets" ;;
+      "an app id not a number") printf 'APP_ID=x\n' >"$SECRETS" ;;
+      "a suspended installation") WC_SUSPENDED=2026-11-02T00:00:00Z ;;
+      "not only selected repositories") WC_SELECTION=all ;;
+      "a refused token request") WC_HTTP=403 ;;
+      "a token carrying more") WC_PERMS='{"administration":"write"}' ;;
+    esac
+    jwt_call() {
+      case "$1 $2" in
+        "GET app") LAST_HTTP=200; LAST_OUT="$(jq -n -c --argjson p "$WANT_PERMS" '{id: 123456, owner: {login: "Thebigtuna88"}, slug: "frg26-app", permissions: $p}')" ;;
+        "GET app/installations"*) LAST_HTTP=200
+          LAST_OUT="$(jq -n -c --argjson p "$WANT_PERMS" --arg s "$WC_SUSPENDED" --arg r "$WC_SELECTION" '[{id: 77, account: {login: "Thebigtuna88"}, repository_selection: $r, suspended_at: (if $s == "" then null else $s end), permissions: $p}]')" ;;
+        "POST app/installations/77/access_tokens") LAST_HTTP="$WC_HTTP"
+          if [[ "$WC_HTTP" == 201 ]]; then
+            LAST_OUT="$(jq -n -c --arg t "ghs_word$(printf 'W%.0s' $(seq 1 30))" --argjson p "$WC_PERMS" '{token: $t, repository_selection: "selected", permissions: $p, repositories: [{full_name: "Thebigtuna88/forge-frg26-throwaway"}]}')"
+          else LAST_OUT='{"message":"Forbidden"}'; fi ;;
+      esac
+      [[ "$LAST_HTTP" =~ ^2 ]]
+    }
+    app_gh() { case "$*" in "api installation/repositories"*) echo "$REPO"; echo "Thebigtuna88/other" ;; esac; return 0; }
+    rc=0; out="$("$fn" 2>&1)" || rc=$?
+    assert_exit 2 "$rc" "$name: $fn stops"
+    if [[ "$how" == whole ]]; then
+      assert_eq "$out" "github-throwaway: $want" "$name: dd94265's words"
+    else
+      [[ "$out" == "github-throwaway: $want"* ]] || _t_fail "$name: not dd94265's words: [$out]"
+    fi
   done
-  APP_KEY="$T_TMP/no-such-key.pem"
-  SECRETS="$T_TMP/no-such-secrets"
-  why="$(load_app_try >/dev/null 2>&1; echo "status $? $TRY_WHY")"
-  rc=0; out="$(load_app 2>&1)" || rc=$?
-  assert_exit 2 "$rc" "load_app stops"
-  assert_contains "$why" "status 1 missing file $T_TMP/no-such-secrets" "load_app_try"
-  assert_eq "$out" "github-throwaway: ${why#status 1 }" "load_app: the same words"
+}
+
+# Round 133 (owner; review round 118's C1 = SEC-1): a control's failure note carries a fixed category and, where it
+# has one, a status code checked to be three digits; never GitHub's own text (here a marker in every field a check
+# reads: the app's owner, name and permissions, the repositories reached, a refusal's message, a token's
+# permissions). A status is called refused only as suspend-check calls one: 401, 403 or 404, not a rate limit.
+test_a_controls_note_carries_only_a_category_and_a_status_code() {
+  local case name check want refused out mk
+  mk=frg26-planted-marker
+  for case in "an owner not the owner's|need_app_identity_try|the app's owner is not as expected|" \
+    "an unexpected app name|need_app_identity_try|the app's name is not as expected|" \
+    "the app's own permissions|need_app_identity_try|the app's own permissions are not as expected|" \
+    "an installation reaching more|need_installation_scope_try|the installation reaches more than the throwaway|" \
+    "a refusal|mint_token_try|the token request was refused (HTTP 403)|yes" \
+    "a 422|mint_token_try|the token request brought no token (HTTP 422)|no" \
+    "a rate limit|mint_token_try|the token request brought no token (HTTP 403)|no" \
+    "a token carrying more|mint_token_try|the token carries more than was asked; it was revoked|no" \
+    "a server error|mint_token_try|the token request got no usable answer (HTTP 502)|no" \
+    "a status not three digits|mint_token_try|the token request got no usable answer (HTTP none)|no"; do
+    IFS='|' read -r name check want refused <<<"$case"
+    held_stubs
+    make_jwt_try() { JWT=jwt.stand-in.value; }
+    INSTALLATION_ID=77 APP_ID=123456
+    NC_OWNER=Thebigtuna88 NC_SLUG=frg26-app NC_APP_PERMS="$WANT_PERMS" NC_HTTP=201 NC_PERMS="$WANT_PERMS" NC_MESSAGE="$mk"
+    case "$name" in
+      "an owner not the owner's") NC_OWNER="$mk" ;;
+      "an unexpected app name") NC_SLUG="bad $mk" ;;
+      "the app's own permissions") NC_APP_PERMS="{\"$mk\":\"write\"}" ;;
+      "a refusal") NC_HTTP=403 ;;
+      "a 422") NC_HTTP=422 ;;
+      "a rate limit") NC_HTTP=403 NC_MESSAGE="API rate limit exceeded $mk" ;;
+      "a token carrying more") NC_PERMS="{\"$mk\":\"write\"}" ;;
+      "a server error") NC_HTTP=502 ;;
+      "a status not three digits") NC_HTTP=4x2 ;;
+    esac
+    jwt_call() {
+      case "$1 $2" in
+        "GET app") LAST_HTTP=200; LAST_OUT="$(jq -n -c --argjson p "$NC_APP_PERMS" --arg o "$NC_OWNER" --arg s "$NC_SLUG" '{id: 123456, owner: {login: $o}, slug: $s, permissions: $p}')" ;;
+        "GET app/installations"*) LAST_HTTP=200
+          LAST_OUT="$(jq -n -c --argjson p "$WANT_PERMS" '[{id: 77, account: {login: "Thebigtuna88"}, repository_selection: "selected", suspended_at: null, permissions: $p}]')" ;;
+        "POST app/installations/77/access_tokens") LAST_HTTP="$NC_HTTP"
+          if [[ "$NC_HTTP" == 201 ]]; then
+            LAST_OUT="$(jq -n -c --arg t "ghs_note$(printf 'N%.0s' $(seq 1 30))" --argjson p "$NC_PERMS" '{token: $t, repository_selection: "selected", permissions: $p, repositories: [{full_name: "Thebigtuna88/forge-frg26-throwaway"}]}')"
+          else LAST_OUT="{\"message\":\"$NC_MESSAGE\"}"; fi ;;
+      esac
+      [[ "$LAST_HTTP" =~ ^2 ]]
+    }
+    app_gh() { case "$*" in "api installation/repositories"*) echo "$REPO"; echo "$mk/other" ;; esac; return 0; }
+    out="$(control_request "$check" 2>&1)"
+    assert_contains "$out" "note: the control failed: $want" "$name"
+    assert_not_contains "$out" "$mk" "$name: GitHub's own text"
+    [[ "$refused" != no ]] || assert_not_contains "$out" "refused" "$name: called refused"
+  done
 }
 
 # Round 132: a control's token is the run's own from its answer on (request_token registers it): the control
@@ -3326,16 +3397,36 @@ test_a_controls_request_that_hangs_stops_the_run_its_token_settled() {
   ((SECS <= CALL_SECS + CLEANUP_SECS + 3)) || _t_fail "took ${SECS}s, over the request's ${CALL_SECS}s and the clean-up's ${CLEANUP_SECS}s"
   assert_not_contains "$OUT" "NEXT TEST ACTION"
   assert_contains "$OUT" "STOPPED: "
+  # Round 133 (review round 118's SEC-2): the control's failure is recorded before the run stops, and no request is
+  # sent after the timeout but the clean-up's (its first revocation is token1's).
+  assert_contains "$OUT" "note: the control failed: a request had no answer within its limit"
+  assert_eq "$(grep -m 1 'api -X DELETE installation/token' "$T_TMP/calls" | cut -d' ' -f2)" 1 "the first revocation after the timeout"
   assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3 token4; NOT confirmed: none; nothing left undone"
   assert_not_contains "$OUT" "$(cleanup_token 4)" "the control's token printed"
+}
+
+# Round 133 (owner; review round 118's SEC-2): a control's token request with no answer in time (a real into and
+# with_timeout around a curl that never answers) is the control's failure, recorded before the run stops; the
+# token it may have issued stays unresolved (possibly issued, never received); nothing is sent after it.
+test_a_controls_token_request_with_no_answer_is_recorded_and_left_unresolved() {
+  cleanup_stubs
+  curl() { /bin/sleep 600; }
+  jwt_call() { local out; into out with_timeout "$CALL_SECS" curl -q https://api.github.com/stand-in || true; LAST_HTTP="" LAST_OUT=""; return 1; }
+  stopped_run_cleanup 0 "" 'control_request mint_token_try; echo "NEXT TEST ACTION"'
+  assert_exit 2 "$RC" "the run's status (137: still running after 20s)"
+  assert_not_contains "$OUT" "NEXT TEST ACTION"
+  assert_contains "$OUT" "note: the control failed: a request had no answer within its limit"
+  assert_contains "$OUT" "TOKEN token4 possibly issued, never received"
+  assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "possibly issued, never received: token4"
+  assert_eq "$(grep -c '^app_gh 4 ' "$T_TMP/calls")" 0 "a request with a token4"
 }
 
 # Round 132: A9's control (the new key's token request) that fails is recorded as failed, with why, and the step
 # goes on to its reading; never a stop. A token it brought that carries more than was asked is revoked.
 test_a9_records_a_control_that_fails_with_why() {
   local case name answer why out rc
-  for case in "refused|403|{\"message\":\"Forbidden\"}|GitHub refused the token request (HTTP 403)" \
-    "more than was asked|201|{\"token\":\"ghs_extra$(printf 'E%.0s' $(seq 1 30))\",\"repository_selection\":\"selected\",\"permissions\":{\"administration\":\"write\"},\"repositories\":[{\"full_name\":\"Thebigtuna88/forge-frg26-throwaway\"}]}|carries more than was asked"; do
+  for case in "refused|403|{\"message\":\"Forbidden\"}|the token request was refused (HTTP 403)" \
+    "more than was asked|201|{\"token\":\"ghs_extra$(printf 'E%.0s' $(seq 1 30))\",\"repository_selection\":\"selected\",\"permissions\":{\"administration\":\"write\"},\"repositories\":[{\"full_name\":\"Thebigtuna88/forge-frg26-throwaway\"}]}|the token carries more than was asked; revoking it failed"; do
     IFS='|' read -r name rc answer why <<<"$case"
     held_stubs
     openssl genrsa -out "$T_TMP/app-new.pem" 2048 2>/dev/null
@@ -3356,8 +3447,7 @@ test_a9_records_a_control_that_fails_with_why() {
     rc=0; out="$(cmd_key_check 2>&1)" || rc=$?
     assert_exit 1 "$rc" "$name: a failed control"
     assert_contains "$out" "RESULT A9 permissions FAIL attempt=refused control=failed" "$name"
-    assert_contains "$out" "note: the control failed: " "$name"
-    assert_contains "$out" "$why" "$name"
+    assert_contains "$out" "note: the control failed: $why" "$name"
     assert_contains "$out" "READING A9b a token issued before the key was deleted" "$name: the step went on"
     if [[ "$name" == "more than was asked" ]]; then
       assert_contains "$(cat "$T_TMP/app-gh.log")" "ghs_extra api -X DELETE installation/token" "$name: its token revoked"
@@ -3372,9 +3462,9 @@ test_a9_records_a_control_that_fails_with_why() {
 test_e1s_control_keeps_its_identity_scope_and_permission_checks() {
   local case name suspended reach extra rc_want want why revoked out rc
   for case in "every check passes|||no|0|RESULT E1 permissions PASS attempt=refused control=ok||whole narrow" \
-    "still suspended|2026-11-02T00:00:00Z||no|1|RESULT E1 permissions FAIL|the app's installation is suspended|" \
-    "it reaches another repository||other|no|1|RESULT E1 permissions FAIL|the app must be installed on Thebigtuna88/forge-frg26-throwaway only|whole" \
-    "its token carries more|||yes|1|RESULT E1 permissions FAIL|the token GitHub issued carries more than was asked|whole narrow"; do
+    "still suspended|2026-11-02T00:00:00Z||no|1|RESULT E1 permissions FAIL|the installation is suspended|" \
+    "it reaches another repository||other|no|1|RESULT E1 permissions FAIL|the installation reaches more than the throwaway|whole" \
+    "its token carries more|||yes|1|RESULT E1 permissions FAIL|the token carries more than was asked; it was revoked|whole narrow"; do
     IFS='|' read -r name suspended reach extra rc_want want why revoked <<<"$case"
     held_stubs
     state_set E1 "refused HTTP-403"

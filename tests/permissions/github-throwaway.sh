@@ -136,6 +136,8 @@ PENDING_CREATE=""   # a test issue's create from before it is sent until its ans
 ISSUES_SWEEP_BEGUN="" # set when sweep_issues starts, and ISSUES_SWEPT when it has ended (round 102)
 ISSUES_SWEPT=""
 TRY_WHY=""          # what a try form found failing, in the words its wrapper stops with (round 132)
+TRY_WHAT=""         # the same failure as a fixed category: the only text a control's note carries (round 133)
+IN_CONTROL=""       # set while A9's or E1's control runs (control_request, round 133)
 REQ_JOBS=""         # the requests (and waits) this shell has running, stopped whole by a stop
 # Set (local) while a tidy-up runs (sweep_prs, sweep_issues, cancel_waiting_runs): as in the
 # clean-up, its requests are bounded, and one with no answer in time is named as left undone by the
@@ -988,6 +990,9 @@ stop_note() { # <seconds> <runner> <args…>
 timeout_check() {
   [[ -z "$CLEANUP_DEADLINE" && -z "$PROBE_ACTIVE" && -z "$TIDY_UP" && -n "$WORK" && -n "$STOP_LINES" ]] || return 0
   [[ -z "$IN_JOB" ]] || exit 124
+  # Round 133 (review round 118's SEC-2): inside A9's or E1's control, the request with no answer is the control's
+  # failure, recorded first; nothing is sent before the stop, and a failed record never keeps the run from it.
+  if [[ -n "$IN_CONTROL" ]]; then say "note: the control failed: a request had no answer within its limit" || true; fi
   STOP_WHY="STOPPED: $(printf '%s' "$STOP_LINES" | sort -u | tr '\n' ';' | sed 's/;$//'); the run starts no further test action"
   exit 2
 }
@@ -1777,6 +1782,14 @@ owner_uid() {
   printf '%s' "$id"
 }
 
+# Round 133 (owner; review round 118's C1 = SEC-1): a try form's failure in two forms. TRY_WHAT, a fixed category
+# with at most a status code checked to be three digits (http_code), is all a control's note says: never GitHub's
+# own text, which redaction can't know. TRY_WHY keeps the words the wrapper stops with, as at dd94265. Always 1.
+try_fail() { TRY_WHAT="$1" TRY_WHY="$2"; return 1; } # <category> <words>
+http_code() { if [[ "${1:-}" =~ ^[1-5][0-9][0-9]$ ]]; then printf '%s' "$1"; else printf none; fi; }
+# A token request is called refused only as suspend-check calls a refusal: 401, 403 or 404, not a rate limit.
+token_refusal() { [[ "${1:-}" =~ ^(401|403|404)$ ]] && ! printf '%s' "$2" | grep -Ei 'rate limit|abuse detection' >/dev/null; }
+
 # Round 132 (owner, 2026-12-17; option-b-proposal.md approach 1): load_app's checks in a try form, which
 # returns 1 with TRY_WHY (what failed, in the words the step stopped with) instead of stopping the step, so
 # A9's and E1's controls can run them in the step's own shell; load_app stops the step with those words, as before.
@@ -1784,16 +1797,16 @@ load_app_try() { # the app's id and private key: present, private (mode 600 in a
   local f dir mode
   for f in "$SECRETS" "$APP_KEY"; do
     dir="$(dirname "$f")"
-    [[ -d "$dir" && ! -L "$dir" ]] || { TRY_WHY="missing secrets folder $dir"; return 1; }
-    mode="$(stat -f %Lp "$dir" 2>/dev/null)" || { TRY_WHY="can't read the mode of $dir"; return 1; }
-    [[ "$mode" == 700 ]] || { TRY_WHY="$dir must be mode 700 (it is $mode)"; return 1; }
-    [[ -f "$f" && ! -L "$f" ]] || { TRY_WHY="missing file $f"; return 1; }
-    mode="$(stat -f %Lp "$f" 2>/dev/null)" || { TRY_WHY="can't read the mode of $f"; return 1; }
-    [[ "$mode" == 600 ]] || { TRY_WHY="$f must be mode 600 (it is $mode)"; return 1; }
+    [[ -d "$dir" && ! -L "$dir" ]] || { try_fail "the app's local id or key failed its checks" "missing secrets folder $dir"; return 1; }
+    mode="$(stat -f %Lp "$dir" 2>/dev/null)" || { try_fail "the app's local id or key failed its checks" "can't read the mode of $dir"; return 1; }
+    [[ "$mode" == 700 ]] || { try_fail "the app's local id or key failed its checks" "$dir must be mode 700 (it is $mode)"; return 1; }
+    [[ -f "$f" && ! -L "$f" ]] || { try_fail "the app's local id or key failed its checks" "missing file $f"; return 1; }
+    mode="$(stat -f %Lp "$f" 2>/dev/null)" || { try_fail "the app's local id or key failed its checks" "can't read the mode of $f"; return 1; }
+    [[ "$mode" == 600 ]] || { try_fail "the app's local id or key failed its checks" "$f must be mode 600 (it is $mode)"; return 1; }
   done
   APP_ID="$(sed -n 's/^APP_ID=//p' "$SECRETS" | tail -n 1)"
-  [[ "$APP_ID" =~ ^[0-9]{1,12}$ ]] || { TRY_WHY="APP_ID is missing or not a number"; return 1; }
-  head -n 1 "$APP_KEY" | grep -Eq '^-----BEGIN (RSA )?PRIVATE KEY-----$' || { TRY_WHY="$APP_KEY is not a private key (PEM)"; return 1; }
+  [[ "$APP_ID" =~ ^[0-9]{1,12}$ ]] || { try_fail "the app's local id or key failed its checks" "APP_ID is missing or not a number"; return 1; }
+  head -n 1 "$APP_KEY" | grep -Eq '^-----BEGIN (RSA )?PRIVATE KEY-----$' || { try_fail "the app's local id or key failed its checks" "$APP_KEY is not a private key (PEM)"; return 1; }
 }
 load_app() { load_app_try || die "$TRY_WHY"; }
 
@@ -1807,11 +1820,11 @@ b64url() { base64 | tr -d '\n=' | tr '/+' '_-'; }
 # A9's and E1's controls can run them in the step's own shell; make_jwt stops the step with those words, as before.
 make_jwt_try() {
   local now h p sig
-  now="$(date +%s)" || { TRY_WHY="can't read the clock"; return 1; }
+  now="$(date +%s)" || { try_fail "signing the app's JWT failed" "can't read the clock"; return 1; }
   h="$(printf '{"alg":"RS256","typ":"JWT"}' | b64url)"
   p="$(printf '{"iat":%s,"exp":%s,"iss":%s}' "$((now - 60))" "$((now + 540))" "$APP_ID" | b64url)"
-  sig="$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -sign "$APP_KEY" -binary | b64url)" || { TRY_WHY="signing the JWT failed"; return 1; }
-  [[ -n "$sig" ]] || { TRY_WHY="signing the JWT failed"; return 1; }
+  sig="$(printf '%s.%s' "$h" "$p" | openssl dgst -sha256 -sign "$APP_KEY" -binary | b64url)" || { try_fail "signing the app's JWT failed" "signing the JWT failed"; return 1; }
+  [[ -n "$sig" ]] || { try_fail "signing the app's JWT failed" "signing the JWT failed"; return 1; }
   JWT="$h.$p.$sig"
 }
 make_jwt() { make_jwt_try || die "$TRY_WHY"; }
@@ -1854,30 +1867,30 @@ jwt_curl() { # <curl args…>
 # A9's and E1's controls can run them in the step's own shell; need_app_identity stops the step with those words, as before.
 need_app_identity_try() {
   make_jwt_try || return 1
-  jwt_call GET app || { TRY_WHY="GitHub refused the app's signed request (HTTP ${LAST_HTTP:-none}): $(evidence)"; return 1; }
+  jwt_call GET app || { try_fail "the app's signed request failed (HTTP $(http_code "${LAST_HTTP:-}"))" "GitHub refused the app's signed request (HTTP ${LAST_HTTP:-none}): $(evidence)"; return 1; }
   local app id owner slug inst got
   app="$LAST_OUT"
   id="$(jq -r .id <<<"$app" 2>/dev/null)" || id=""
   owner="$(jq -r .owner.login <<<"$app" 2>/dev/null)" || owner=""
   slug="$(jq -r .slug <<<"$app" 2>/dev/null)" || slug=""
-  [[ "$id" == "$APP_ID" ]] || { TRY_WHY="the key belongs to app '$id', not APP_ID $APP_ID"; return 1; }
-  [[ "$owner" == "$OWNER" ]] || { TRY_WHY="the app belongs to '$owner', not $OWNER"; return 1; }
-  [[ "$slug" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { TRY_WHY="unexpected app name '$slug'"; return 1; }
+  [[ "$id" == "$APP_ID" ]] || { try_fail "the key's app is not the configured app" "the key belongs to app '$id', not APP_ID $APP_ID"; return 1; }
+  [[ "$owner" == "$OWNER" ]] || { try_fail "the app's owner is not as expected" "the app belongs to '$owner', not $OWNER"; return 1; }
+  [[ "$slug" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { try_fail "the app's name is not as expected" "unexpected app name '$slug'"; return 1; }
   # The app's own permissions too, not only the installation's: a change the owner made to the app
   # that awaits the installation's approval shows here first (round 20, C1).
   got="$(jq -S -c .permissions <<<"$app" 2>/dev/null)" || got=error
-  [[ "$got" == "$WANT_PERMS" ]] || { TRY_WHY="the app itself must ask for exactly $WANT_PERMS (it asks for $got)"; return 1; }
+  [[ "$got" == "$WANT_PERMS" ]] || { try_fail "the app's own permissions are not as expected" "the app itself must ask for exactly $WANT_PERMS (it asks for $got)"; return 1; }
   APP_SLUG="$slug"
   APP_BOT="${slug}[bot]"
-  jwt_call GET "app/installations?per_page=100" || { TRY_WHY="can't list the app's installations: $(evidence)"; return 1; }
+  jwt_call GET "app/installations?per_page=100" || { try_fail "listing the app's installations failed (HTTP $(http_code "${LAST_HTTP:-}"))" "can't list the app's installations: $(evidence)"; return 1; }
   inst="$(jq -c --arg o "$OWNER" 'if type == "array" and length == 1 and .[0].account.login == $o then .[0] else empty end' <<<"$LAST_OUT" 2>/dev/null)" || inst=""
-  [[ -n "$inst" ]] || { TRY_WHY="the app must be installed exactly once, on $OWNER's account"; return 1; }
-  [[ "$(jq -r .repository_selection <<<"$inst")" == selected ]] || { TRY_WHY="the installation must use \"Only select repositories\""; return 1; }
-  [[ "$(jq -r .suspended_at <<<"$inst")" == null ]] || { TRY_WHY="the app's installation is suspended"; return 1; }
+  [[ -n "$inst" ]] || { try_fail "the app is not installed exactly once, on the owner's account" "the app must be installed exactly once, on $OWNER's account"; return 1; }
+  [[ "$(jq -r .repository_selection <<<"$inst")" == selected ]] || { try_fail "the installation does not use only selected repositories" "the installation must use \"Only select repositories\""; return 1; }
+  [[ "$(jq -r .suspended_at <<<"$inst")" == null ]] || { try_fail "the installation is suspended" "the app's installation is suspended"; return 1; }
   got="$(jq -S -c .permissions <<<"$inst")"
-  [[ "$got" == "$WANT_PERMS" ]] || { TRY_WHY="the app's permissions must be exactly $WANT_PERMS (they are $got)"; return 1; }
+  [[ "$got" == "$WANT_PERMS" ]] || { try_fail "the installation's permissions are not as expected" "the app's permissions must be exactly $WANT_PERMS (they are $got)"; return 1; }
   INSTALLATION_ID="$(jq -r .id <<<"$inst")"
-  [[ "$INSTALLATION_ID" =~ ^[0-9]+$ ]] || { TRY_WHY="unexpected installation id"; return 1; }
+  [[ "$INSTALLATION_ID" =~ ^[0-9]+$ ]] || { try_fail "the installation's id is not as expected" "unexpected installation id"; return 1; }
 }
 need_app_identity() { need_app_identity_try || die "$TRY_WHY"; }
 
@@ -1952,9 +1965,11 @@ mint_try() { # <request json> <narrowed|whole> [permissions json, sorted]
   ans="$REQ_ANSWER" ok="$REQ_OK"
   if [[ "$REQ_TOKEN" == no ]]; then
     if [[ "$REQ_UNRECEIVED" == yes ]]; then
-      TRY_WHY="the token request got no usable answer (HTTP ${LAST_HTTP:-none}${JWT_ERR:+, $JWT_ERR}): it holds no installation token, but GitHub may have issued one this run never received, which can't be revoked from here; if so its expiry is unknown: one hour from when GitHub issued it (the request was sent at $REQ_AT by this Mac's clock). The run stops and does not ask again"
+      try_fail "the token request got no usable answer (HTTP $(http_code "${LAST_HTTP:-}"))" "the token request got no usable answer (HTTP ${LAST_HTTP:-none}${JWT_ERR:+, $JWT_ERR}): it holds no installation token, but GitHub may have issued one this run never received, which can't be revoked from here; if so its expiry is unknown: one hour from when GitHub issued it (the request was sent at $REQ_AT by this Mac's clock). The run stops and does not ask again"
       return 3
     fi
+    TRY_WHAT="the token request brought no token (HTTP $(http_code "$LAST_HTTP"))"
+    if token_refusal "$LAST_HTTP" "$ans"; then TRY_WHAT="the token request was refused (HTTP $(http_code "$LAST_HTTP"))"; fi
     TRY_WHY="GitHub refused the token request (HTTP $LAST_HTTP): $(printf '%s' "$ans" | tail -n 3 | tr '\n\t' '  ' | cut -c1-240)"
     return 1
   fi
@@ -1966,18 +1981,18 @@ mint_try() { # <request json> <narrowed|whole> [permissions json, sorted]
   if [[ $ok -ne 0 ]]; then
     # What happened, never more (round 57, C3, SEC-2).
     if revoke_token; then
-      TRY_WHY="the token request did not end cleanly (HTTP ${LAST_HTTP:-none}${JWT_ERR:+, $JWT_ERR}), but its answer held a token: it was revoked, and the clean-up checks it"
+      try_fail "the token request did not end cleanly (HTTP $(http_code "${LAST_HTTP:-}")); its token was revoked" "the token request did not end cleanly (HTTP ${LAST_HTTP:-none}${JWT_ERR:+, $JWT_ERR}), but its answer held a token: it was revoked, and the clean-up checks it"
       return 1
     fi
-    TRY_WHY="the token request did not end cleanly (HTTP ${LAST_HTTP:-none}${JWT_ERR:+, $JWT_ERR}), but its answer held a token: revoking it failed; the exit clean-up tries again and checks it"
+    try_fail "the token request did not end cleanly (HTTP $(http_code "${LAST_HTTP:-}")); revoking its token failed" "the token request did not end cleanly (HTTP ${LAST_HTTP:-none}${JWT_ERR:+, $JWT_ERR}), but its answer held a token: revoking it failed; the exit clean-up tries again and checks it"
     return 1
   fi
   if [[ ! "$t" =~ ^ghs_[A-Za-z0-9._-]+$ ]] || [[ ${#t} -lt 30 || ${#t} -gt 4096 ]]; then
     if revoke_token; then
-      TRY_WHY="GitHub's answer holds a token in a form this script doesn't expect: it was revoked"
+      try_fail "the token is in an unexpected form; it was revoked" "GitHub's answer holds a token in a form this script doesn't expect: it was revoked"
       return 1
     fi
-    TRY_WHY="GitHub's answer holds a token in a form this script doesn't expect, and revoking it failed: it may work until it expires, within an hour; the exit clean-up tries once more"
+    try_fail "the token is in an unexpected form; revoking it failed" "GitHub's answer holds a token in a form this script doesn't expect, and revoking it failed: it may work until it expires, within an hour; the exit clean-up tries once more"
     return 1
   fi
   # The answer holds the token: read through pipes, never a here-string's temp file (round 109).
@@ -1986,10 +2001,10 @@ mint_try() { # <request json> <narrowed|whole> [permissions json, sorted]
   repos="$(printf '%s' "$ans" | jq -c '[.repositories[]?.full_name]' 2>/dev/null)" || repos=error
   if [[ "$perms" != "$want" || "$sel" != selected ]] || [[ "$2" == narrowed && "$repos" != "[\"$REPO\"]" ]]; then
     if revoke_token; then
-      TRY_WHY="the token GitHub issued carries more than was asked (permissions $perms, repositories $sel $repos): it was revoked"
+      try_fail "the token carries more than was asked; it was revoked" "the token GitHub issued carries more than was asked (permissions $perms, repositories $sel $repos): it was revoked"
       return 1
     fi
-    TRY_WHY="the token GitHub issued carries more than was asked (permissions $perms, repositories $sel $repos), and revoking it failed: it may work until it expires, within an hour; the exit clean-up tries once more"
+    try_fail "the token carries more than was asked; revoking it failed" "the token GitHub issued carries more than was asked (permissions $perms, repositories $sel $repos), and revoking it failed: it may work until it expires, within an hour; the exit clean-up tries once more"
     return 1
   fi
   # Named fields only, so nothing else GitHub may add to its answer is ever printed.
@@ -2008,7 +2023,10 @@ need_installation_scope_try() {
   # Bounded like every other request (round 74, C1, SEC-1); E1's control makes it too (round 132).
   into got with_timeout "$(call_secs)" app_gh api installation/repositories --paginate --jq '.repositories[].full_name' 2>/dev/null || got=error
   revoke_token
-  [[ "$got" == "$REPO" ]] || { TRY_WHY="the app must be installed on $REPO only (it reaches: $(printf '%s' "$got" | tr '\n' ' '))"; return 1; }
+  [[ "$got" != "$REPO" ]] || return 0
+  local what="the installation reaches more than the throwaway"
+  [[ "$got" != error ]] || what="the installation's repositories could not be read"
+  try_fail "$what" "the app must be installed on $REPO only (it reaches: $(printf '%s' "$got" | tr '\n' ' '))"
 }
 need_installation_scope() { need_installation_scope_try || die "$TRY_WHY"; }
 
@@ -2028,8 +2046,16 @@ revoke_token() { # [seconds] DELETE /installation/token, which GitHub documents 
   with_timeout "$secs" app_gh api -X DELETE installation/token >/dev/null 2>&1 || rc=$?
   if [[ $rc -ne 0 ]]; then say "note: revoking a token failed or timed out; GitHub expires it within an hour"; fi
   REVOKED_TOKENS="$REVOKED_TOKENS $TOKEN"
-  # Only a confirmed revocation leaves the list: a failed one is tried again on exit (round 26).
-  # GitHub's answer that it was done is kept: the clean-up's confirmation needs it (round 74, SEC-2).
+  # Round 133 (review round 118's SEC-4): OUTSTANDING is the tokens this run may still ask GitHub to revoke; leaving
+  # it says no more than that no further request is due. A token leaves it in three ways:
+  # - here, once GitHub answered its revocation as done (REVOKE_OK keeps that answer, round 74, SEC-2): not a
+  #   confirmation; a failed or unanswered request leaves it on the list, tried again on exit (round 26);
+  # - in the clean-up, once a read with it got HTTP 401 (revocation_judged): confirmed revoked only with that answer
+  #   and at least a minute before its recorded expiry; near or after its expiry, with no expiry known, or with no
+  #   answer that it was done, the 401 may be its expiry or another cause: NOT confirmed, said with why, and not
+  #   tried again;
+  # - held for a later check (hold-token: outstanding_drop, HELD_KEPT), never revoked by the clean-up.
+  # Every issued token stays in ISSUED, which the clean-up reports on whichever way it left.
   if [[ $rc -eq 0 ]]; then
     outstanding_drop "$TOKEN"
     REVOKE_OK="$REVOKE_OK $TOKEN"
@@ -2214,20 +2240,27 @@ app_session_try() {
 # subshell only so a failed check would not end the step; every later round made up for that separation). Every
 # token it brings is the run's from its answer on (request_token registers it before anything is judged): revoked
 # here once the check is done, then confirmed (HTTP 401) by the clean-up, or named NOT confirmed, within its cap,
-# like any other. A failed check is the control's failure, said with why, never a stop. An answer that may mean
-# a token never received stops the run, reported, as the attempt beside it does; so does a request that got no
-# answer in time (timeout_check). 0 only if the check passed: a token issued as asked.
+# like any other. A failed check is the control's failure, said, never a stop. An answer that may mean a token
+# never received stops the run, reported, as the attempt beside it does; so does a request that got no answer in
+# time (timeout_check). 0 only if the check passed: a token issued as asked.
+# Round 133 (owner; review round 118's C1 = SEC-1): the note says the failure's fixed category only (TRY_WHAT),
+# never GitHub's own text. Review round 118's SEC-2: the control is marked (IN_CONTROL) while it runs, so a request
+# of its with no answer in time is recorded as its failure before the run stops (timeout_check); and a possibly
+# issued token is recorded so before it is reported and the run stops. Neither record can keep the run from its
+# bounded clean-up: each is said, and the stop comes whatever say does.
 control_request() { # <check…>
   local rc=0 before="$TOKEN"
-  REQ_UNRECEIVED=no
+  REQ_UNRECEIVED=no TRY_WHAT="" TRY_WHY="" IN_CONTROL=1
   "$@" || rc=$?
   if [[ -n "$TOKEN" && "$TOKEN" != "$before" ]]; then revoke_token || true; fi
   if [[ $rc -eq 3 ]]; then
+    say "note: the control failed: ${TRY_WHAT:-a check failed}" || true
     report_unreceived
     die "the control's token request got no usable answer: GitHub may have issued a token this run never received; the run stops"
   fi
   timeout_check
-  [[ $rc -eq 0 ]] || say "note: the control failed: $TRY_WHY"
+  IN_CONTROL=""
+  [[ $rc -eq 0 ]] || say "note: the control failed: ${TRY_WHAT:-a check failed}"
   return $rc
 }
 
