@@ -3405,6 +3405,55 @@ test_a_controls_request_that_hangs_stops_the_run_its_token_settled() {
   assert_not_contains "$OUT" "$(cleanup_token 4)" "the control's token printed"
 }
 
+# Round 134 (owner; review round 119's C1): a 4xx answer settles a token request (nothing issued) only when curl's
+# transfer ended cleanly (JWT_RC 0) and the answer is a whole JSON object. A failed transfer, or an answer cut
+# short, with no token, stays possibly issued, never received: reported, the run stopped, into its bounded
+# clean-up. A token in such an answer is registered, revoked and checked by the clean-up, never called never
+# received, and the run stops too. Each through a control and through mint_token; one token request each, none after.
+test_an_incomplete_4xx_answer_never_settles_a_token_request() {
+  local case name http body rc4 want after
+  for case in "a failed transfer, no token|403|{\"message\":\"Forbidden\"}|18|unreceived" \
+    "an answer cut short, no token|403|{\"message\":\"Forbi|0|unreceived" \
+    "a token in a failed transfer's answer|403|{\"token\":\"<token4>\",\"message\":\"Forbi|18|token" \
+    "a whole refusal, cleanly|403|{\"message\":\"Forbidden\"}|0|refused"; do
+    IFS='|' read -r name http body rc4 want <<<"$case"
+    for after in "control_request mint_token_try" "mint_token"; do
+      cleanup_stubs
+      printf '%s\n%s\n%s\n' "$http" "${body//<token4>/$(cleanup_token 4)}" "$rc4" >"$T_TMP/answer"
+      : >"$T_TMP/token-requests"
+      jwt_call() {
+        [[ "$1" != POST ]] || echo "$2" >>"$T_TMP/token-requests"
+        LAST_HTTP="$(sed -n 1p "$T_TMP/answer")" LAST_OUT="$(sed -n 2p "$T_TMP/answer")" JWT_RC="$(sed -n 3p "$T_TMP/answer")"
+        JWT_ERR=""
+        [[ "$JWT_RC" == 0 ]] || JWT_ERR="curl: ($JWT_RC) stand-in transfer error"
+        return 1
+      }
+      stopped_run_cleanup 0 "" "$after"'; echo "NEXT TEST ACTION"'
+      assert_eq "$(grep -c . "$T_TMP/token-requests")" 1 "$name, $after: token requests"
+      assert_not_contains "$OUT" "$(cleanup_token 4)" "$name, $after: the token printed"
+      case "$want" in
+        unreceived)
+          assert_not_contains "$OUT" "NEXT TEST ACTION" "$name, $after: a test action after it"
+          assert_contains "$OUT" "TOKEN token4 possibly issued, never received" "$name, $after"
+          assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "possibly issued, never received: token4" "$name, $after" ;;
+        token)
+          assert_not_contains "$OUT" "NEXT TEST ACTION" "$name, $after: a test action after it"
+          assert_not_contains "$OUT" "never received" "$name, $after: its token called never received"
+          assert_contains "$(cat "$T_TMP/calls")" "app_gh 4 api -X DELETE installation/token" "$name, $after: its token's revocation"
+          assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "NOT confirmed: token4" "$name, $after" ;;
+        refused)
+          assert_not_contains "$OUT" "never received" "$name, $after: a whole refusal called possibly issued"
+          if [[ "$after" == mint_token ]]; then
+            assert_contains "$OUT" "GitHub refused the token request (HTTP 403)" "$name, $after"
+          else
+            assert_contains "$OUT" "note: the control failed: the token request was refused (HTTP 403)" "$name, $after"
+            assert_contains "$OUT" "NEXT TEST ACTION" "$name, $after: a control's failure stops nothing"
+          fi ;;
+      esac
+    done
+  done
+}
+
 # Round 133 (owner; review round 118's SEC-2): a control's token request with no answer in time (a real into and
 # with_timeout around a curl that never answers) is the control's failure, recorded before the run stops; the
 # token it may have issued stays unresolved (possibly issued, never received); nothing is sent after it.

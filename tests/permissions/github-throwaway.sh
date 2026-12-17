@@ -1907,7 +1907,8 @@ need_app_identity() { need_app_identity_try || die "$TRY_WHY"; }
 # (TOKEN, OUTSTANDING, MINTED, ISSUED, ISSUED_META) before the signal is acted on, so the clean-up
 # tries its revocation and checks it; one in a lost or cut answer can't be, and is reported. A token
 # is taken from the answer whatever happened to the transfer (round 56, C1), a whole quoted value
-# only, never a cut one. An answer without one that isn't a clear refusal (4xx) - a timeout, a broken
+# only, never a cut one. An answer without one that isn't a clear refusal (a 4xx, whole and cleanly transferred,
+# round 134) - a timeout, a broken
 # transfer, a 5xx, a 2xx without a readable token (round 57, C2) - may mean a token this run never
 # received: it goes to UNRECEIVED for the clean-up's report (round 56, SEC-1). Never dies once the
 # request is sent. Sets REQ_OK (0 when curl finished cleanly with a 2xx), REQ_ANSWER (the body),
@@ -1940,7 +1941,10 @@ request_token() { # <request json>
     ISSUED_META="$ISSUED_META$label $meta
 "
     REQ_TOKEN=yes
-  elif [[ ! "$LAST_HTTP" =~ ^4[0-9][0-9]$ ]]; then
+  elif [[ ! "$LAST_HTTP" =~ ^4[0-9][0-9]$ || "$JWT_RC" != 0 ]] || ! printf '%s' "$REQ_ANSWER" | jq -e 'type == "object"' >/dev/null 2>&1; then
+    # Round 134 (owner; review round 119's C1): a 4xx settles the request (nothing issued) only once curl's transfer
+    # ended cleanly (JWT_RC 0, set by jwt_call for this request) and the answer is a whole JSON object; a failed
+    # transfer, or an answer cut short or otherwise invalid, may have hidden a token: possibly issued.
     UNRECEIVED="$UNRECEIVED$PENDING_MINT
 "
     REQ_UNRECEIVED=yes
@@ -1956,7 +1960,8 @@ request_token() { # <request json>
 # GitHub said it issued, without the token.
 # Round 132: mint's checks in a try form (see load_app_try): 1 with TRY_WHY when GitHub refused, or its token
 # isn't what was asked (revoked first, as before); 3 when its answer may mean a token never received (the request
-# is in UNRECEIVED, for the report). A token in the answer is the run's from request_token on: on its lists
+# is in UNRECEIVED, for the report); 4 (round 134) when its answer held a token but did not end cleanly: that token
+# registered, its revocation tried, the clean-up checks it, and the step stops as mint's always did. A token in the answer is the run's from request_token on: on its lists
 # before anything is judged, so a failure here never takes it from the clean-up.
 mint_try() { # <request json> <narrowed|whole> [permissions json, sorted]
   local want="${3:-$WANT_PERMS}" ans t perms sel repos ok
@@ -1982,10 +1987,10 @@ mint_try() { # <request json> <narrowed|whole> [permissions json, sorted]
     # What happened, never more (round 57, C3, SEC-2).
     if revoke_token; then
       try_fail "the token request did not end cleanly (HTTP $(http_code "${LAST_HTTP:-}")); its token was revoked" "the token request did not end cleanly (HTTP ${LAST_HTTP:-none}${JWT_ERR:+, $JWT_ERR}), but its answer held a token: it was revoked, and the clean-up checks it"
-      return 1
+      return 4
     fi
     try_fail "the token request did not end cleanly (HTTP $(http_code "${LAST_HTTP:-}")); revoking its token failed" "the token request did not end cleanly (HTTP ${LAST_HTTP:-none}${JWT_ERR:+, $JWT_ERR}), but its answer held a token: revoking it failed; the exit clean-up tries again and checks it"
-    return 1
+    return 4
   fi
   if [[ ! "$t" =~ ^ghs_[A-Za-z0-9._-]+$ ]] || [[ ${#t} -lt 30 || ${#t} -gt 4096 ]]; then
     if revoke_token; then
@@ -2257,6 +2262,12 @@ control_request() { # <check…>
     say "note: the control failed: ${TRY_WHAT:-a check failed}" || true
     report_unreceived
     die "the control's token request got no usable answer: GitHub may have issued a token this run never received; the run stops"
+  fi
+  # Round 134 (review round 119's C1): an answer that held a token but did not end cleanly stops the run as well; that
+  # token was registered and its revocation tried (mint_try), and the clean-up checks it.
+  if [[ $rc -eq 4 ]]; then
+    say "note: the control failed: ${TRY_WHAT:-a check failed}" || true
+    die "the control's token request did not end cleanly: the token it held is registered, its revocation was tried, and the clean-up checks it; the run stops"
   fi
   timeout_check
   IN_CONTROL=""
