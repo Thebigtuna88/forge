@@ -21,24 +21,6 @@ fake_token() { printf 'gh%s_%s' s "$(printf 'Z%.0s' $(seq 1 36))"; }
 load() { # source the script (main doesn't run when sourced)
   # shellcheck source=tests/permissions/github-throwaway.sh
   source "$GT"
-  test_req_folder
-}
-
-# A control's request pipes go in a fresh folder of the test's own, not a new one in /private/tmp each
-# time (round 127f): the real run's is never deleted. Fresh, as each stopped run names its first
-# control control1 again.
-test_req_folder() {
-  CONTROL_REQ="$(mktemp -d "$T_TMP/req.XXXXXX")"
-}
-
-# Before each run of a command in a subshell, after the first: the subshell's control count is lost,
-# so the next run names its control control1 again and needs a folder of its own. Made here, in the
-# test's shell, so a failure fails the test; the caller returns then, its command not run.
-fresh_req_folder() { # <which run>
-  CONTROL_REQ=""
-  if test_req_folder && [[ -d "$CONTROL_REQ" && ! -L "$CONTROL_REQ" && -O "$CONTROL_REQ" ]]; then return 0; fi
-  _t_fail "no request-pipe folder for $1"
-  return 1
 }
 
 # Sourcing installs the script's exit clean-up in the test's own subshell. A test that leaves a
@@ -3201,18 +3183,237 @@ test_e1_records_the_suspension_and_needs_the_control() {
   assert_contains "$out" "E1 a new token while suspended: refused"
   assert_contains "$out" "READING E1 a token issued before the suspension"
   assert_eq "$(state_get E1)" "refused HTTP-403"
-  app_session() { TOKEN="ghs_control$(printf 'C%.0s' $(seq 1 30))"; }
+  app_session_try() { TOKEN="ghs_control$(printf 'C%.0s' $(seq 1 30))"; }
   revoke_token() { echo "revoke ${TOKEN:0:11}" >>"$T_TMP/calls"; TOKEN=""; }
   local rc=0
   out="$(cmd_unsuspend_check 2>&1)" || rc=$?
   assert_exit 0 "$rc"
   assert_contains "$out" "RESULT E1 permissions PASS attempt=refused control=ok"
-  # Round 13, C1/SEC-3: the control ran in a subshell; its token must not outlive it.
+  # Round 13, C1/SEC-3: the control's token must not outlive it (round 132: control_request revokes it).
   assert_contains "$(cat "$T_TMP/calls")" "revoke ghs_control" "the control's token was revoked"
-  app_session() { die "the app's installation is suspended"; }
+  app_session_try() { TRY_WHY="the app's installation is suspended"; return 1; }
   rc=0; out="$(cmd_unsuspend_check 2>&1)" || rc=$?
   assert_exit 1 "$rc" "no control after unsuspending"
   assert_contains "$out" "RESULT E1 permissions FAIL"
+}
+
+# Round 132 (owner, 2026-12-17; option-b-proposal.md approach 1): A9's and E1's controls run in the step's own
+# shell as ordinary requests (control_request), never as a process of their own: no control process, keeper, pipe
+# or reader of one is left. The checks they make are the same ones, in try forms that return what failed
+# (TRY_WHY) instead of stopping the step; each wrapper stops as before. curl's descriptor closing
+# (close_inherited) and the checked reader of ordinary answers stay.
+test_a9_and_e1_controls_run_in_the_steps_own_shell() {
+  local f
+  load
+  end_stand_in_run
+  for f in control_token control_start control_wait control_read control_line control_end control_judge control_notes \
+    control_collect control_exit control_begin control_pipes control_ask control_channels; do
+    ! declare -F "$f" >/dev/null || _t_fail "$f: still defined"
+  done
+  [[ -z "${CONTROL_KEEPER:-}${CONTROL_CHANNELS:-}${KEEP_PERL:-}" ]] || _t_fail "a control process's perl is still there"
+  assert_eq "$(grep -c -E 'CONTROL_|control_token|KEEP_PERL' "$GT")" 0 "control process code left in the script"
+  assert_eq "$(grep 'control_request [a-z_]' "$GT" | grep -v '^[[:space:]]*#')" "  if control_request mint_token_try; then ctl=ok; fi
+  if control_request app_session_try; then ctl=ok; fi" "the two controls"
+  for f in load_app make_jwt need_app_identity need_installation_scope mint; do
+    declare -F "${f}_try" >/dev/null || _t_fail "${f}_try: not defined"
+    assert_contains "$(declare -f "$f")" "${f}_try" "$f: its try form"
+    # shellcheck disable=SC2016 # the wrapper's own text
+    assert_contains "$(declare -f "$f")" '|| die "$TRY_WHY"' "$f: stops as before"
+  done
+  assert_contains "$(declare -f app_session)" "need_installation_scope" "app_session: unchanged"
+  for f in load_app_try need_app_identity_try need_installation_scope_try mint_token_try; do
+    assert_contains "$(declare -f app_session_try)" "$f" "app_session_try: the same checks"
+  done
+  declare -F close_inherited >/dev/null || _t_fail "close_inherited (curl's path) is gone"
+  [[ -n "${CHECKED_READER:-}" ]] || _t_fail "the checked reader of ordinary answers is gone"
+}
+
+# Round 132: the try forms say what failed in TRY_WHY with the words their wrappers stop with, and their
+# wrappers stop the step with exactly those words (exit 2): a token carrying more than was asked (revoked
+# first), a refused request, a missing key file.
+test_the_try_forms_say_what_their_wrappers_stop_with() {
+  local case name answer out rc why
+  load
+  end_stand_in_run
+  WORK="$T_TMP/work"
+  mkdir -p "$WORK"
+  INSTALLATION_ID=77
+  app_gh() { :; }
+  for case in "more than was asked|201|{\"token\":\"$(fake_token)\",\"repository_selection\":\"selected\",\"permissions\":{\"administration\":\"write\"},\"repositories\":[{\"full_name\":\"$REPO\"}]}" \
+    "refused|403|{\"message\":\"Forbidden\"}"; do
+    IFS='|' read -r name rc answer <<<"$case"
+    printf '%s\n%s\n' "$rc" "$answer" >"$T_TMP/answer"
+    jwt_call() { LAST_HTTP="$(sed -n 1p "$T_TMP/answer")"; LAST_OUT="$(sed -n 2p "$T_TMP/answer")"; [[ "$LAST_HTTP" =~ ^2 ]]; }
+    why="$(mint_token_try >/dev/null 2>&1; echo "status $? $TRY_WHY")"
+    rc=0; out="$(mint_token 2>&1)" || rc=$?
+    assert_exit 2 "$rc" "$name: mint_token stops"
+    assert_contains "$why" "status 1 " "$name: mint_token_try's status"
+    assert_eq "$out" "github-throwaway: ${why#status 1 }" "$name: the same words"
+  done
+  APP_KEY="$T_TMP/no-such-key.pem"
+  SECRETS="$T_TMP/no-such-secrets"
+  why="$(load_app_try >/dev/null 2>&1; echo "status $? $TRY_WHY")"
+  rc=0; out="$(load_app 2>&1)" || rc=$?
+  assert_exit 2 "$rc" "load_app stops"
+  assert_contains "$why" "status 1 missing file $T_TMP/no-such-secrets" "load_app_try"
+  assert_eq "$out" "github-throwaway: ${why#status 1 }" "load_app: the same words"
+}
+
+# Round 132: a control's token is the run's own from its answer on (request_token registers it): the control
+# revokes it as soon as it is judged, before anything else, and the clean-up confirms it (HTTP 401) or names it
+# NOT confirmed, like every token; it is never printed. Token 4 here; the run's tokens 1-3 are settled as before.
+test_a_controls_token_is_settled_by_the_runs_clean_up() {
+  local case name works fails rc_want want deletes first4 first1 n
+  for case in "confirmed|||0|CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3 token4; NOT confirmed: none; nothing left undone|1" \
+    "still works after its revocation|4||1|CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): token1 token2 token3; NOT confirmed: token4|1" \
+    "its revocation refused||4|1|CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): token1 token2 token3; NOT confirmed: token4|2"; do
+    IFS='|' read -r name works fails rc_want want deletes <<<"$case"
+    cleanup_stubs
+    printf '%s\n' "$works" >"$T_TMP/works"
+    printf '%s\n' "$fails" >"$T_TMP/delete-fails"
+    stopped_run_cleanup 0 "" "control_request mint_token_try || true"
+    assert_exit "$rc_want" "$RC" "$name: the run's status (137: still running after 20s)"
+    assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "$want" "$name"
+    assert_not_contains "$OUT" "$(cleanup_token 4)" "$name: the control's token printed"
+    n="$(grep -c '^app_gh 4 api -X DELETE installation/token' "$T_TMP/calls")"
+    ((n >= deletes)) || _t_fail "$name: token4's revocation sent $n times, not at least $deletes"
+    first4="$(grep -n -m 1 '^app_gh 4 api -X DELETE installation/token' "$T_TMP/calls" | cut -d: -f1)"
+    first1="$(grep -n -m 1 '^app_gh 1 api -X DELETE installation/token' "$T_TMP/calls" | cut -d: -f1)"
+    ((${first4:-0} > 0 && ${first4:-0} < ${first1:-0})) || _t_fail "$name: the control did not revoke its token first (lines ${first4:-none}, ${first1:-none})"
+    if [[ "$name" != "its revocation refused" ]]; then
+      assert_contains "$(cat "$T_TMP/calls")" "app_gh 4 api repos/$REPO --jq .full_name" "$name: token4 checked by a read"
+    fi
+  done
+}
+
+# Round 132: an answer to a control's token request that may mean a token never received is reported whole, as
+# for any request (what was asked, when it was sent, no expiry), and stops the run: no further test action.
+test_a_controls_token_possibly_issued_stops_the_run_and_is_reported() {
+  cleanup_stubs
+  jwt_call() { LAST_HTTP=502; LAST_OUT='{"message":"Server Error"}'; return 1; }
+  stopped_run_cleanup 0 "" 'control_request mint_token_try; echo "NEXT TEST ACTION"'
+  [[ $RC -ne 0 && $RC -ne 137 ]] || _t_fail "the run's status: $RC"
+  assert_contains "$OUT" "TOKEN token4 possibly issued, never received"
+  assert_contains "$OUT" "repositories forge-frg26-throwaway; permissions $WANT_PERMS"
+  assert_contains "$OUT" "the request was sent at"
+  assert_contains "$OUT" "its expiry is unknown"
+  assert_not_contains "$OUT" "NEXT TEST ACTION"
+  assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "possibly issued, never received: token4"
+}
+
+# Round 132: a stop while a control's token request is out is held until its answer's token is registered, as for
+# any request, then acted on: no further test action, and the clean-up revokes and confirms that token too.
+test_a_stop_while_a_controls_token_comes_in_keeps_it() {
+  cleanup_stubs
+  eval "stub_$(declare -f jwt_call)"
+  jwt_call() { /bin/sleep 2; stub_jwt_call "$@"; }
+  # shellcheck disable=SC2016 # run inside the stopped run: $PPID there is the run itself
+  stopped_run_cleanup 0 "" '/bin/sh -c "/bin/sleep 1; kill -TERM \$PPID" & control_request mint_token_try; echo "NEXT TEST ACTION"'
+  assert_exit 143 "$RC" "the run's status (137: still running after 20s)"
+  assert_not_contains "$OUT" "NEXT TEST ACTION"
+  assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3 token4; NOT confirmed: none; nothing left undone"
+  assert_not_contains "$OUT" "$(cleanup_token 4)" "the control's token printed"
+}
+
+# Round 132 (round 74's hanging control, on the new path): a request of a control's that hangs (E1's read of what
+# the installation reaches) ends by its own limit, its whole-installation token is revoked and confirmed like any,
+# and the run then stops (timeout_check), starting no further test action, within the clean-up's cap.
+test_a_controls_request_that_hangs_stops_the_run_its_token_settled() {
+  cleanup_stubs
+  echo "call installation/repositories" >"$T_TMP/hang"
+  stopped_run_cleanup 0 "" 'control_request need_installation_scope_try; echo "NEXT TEST ACTION"'
+  assert_exit 2 "$RC" "the run's status (137: still running after 20s)"
+  ((SECS <= CALL_SECS + CLEANUP_SECS + 3)) || _t_fail "took ${SECS}s, over the request's ${CALL_SECS}s and the clean-up's ${CLEANUP_SECS}s"
+  assert_not_contains "$OUT" "NEXT TEST ACTION"
+  assert_contains "$OUT" "STOPPED: "
+  assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3 token4; NOT confirmed: none; nothing left undone"
+  assert_not_contains "$OUT" "$(cleanup_token 4)" "the control's token printed"
+}
+
+# Round 132: A9's control (the new key's token request) that fails is recorded as failed, with why, and the step
+# goes on to its reading; never a stop. A token it brought that carries more than was asked is revoked.
+test_a9_records_a_control_that_fails_with_why() {
+  local case name answer why out rc
+  for case in "refused|403|{\"message\":\"Forbidden\"}|GitHub refused the token request (HTTP 403)" \
+    "more than was asked|201|{\"token\":\"ghs_extra$(printf 'E%.0s' $(seq 1 30))\",\"repository_selection\":\"selected\",\"permissions\":{\"administration\":\"write\"},\"repositories\":[{\"full_name\":\"Thebigtuna88/forge-frg26-throwaway\"}]}|carries more than was asked"; do
+    IFS='|' read -r name rc answer why <<<"$case"
+    held_stubs
+    openssl genrsa -out "$T_TMP/app-new.pem" 2048 2>/dev/null
+    chmod 600 "$T_TMP/app-new.pem"
+    printf '%s\n%s\n' "$rc" "$answer" >"$T_TMP/answer"
+    OLD_KEY="$APP_KEY"
+    jwt_call() {
+      if [[ "$APP_KEY_SIGNED" == "$OLD_KEY" ]]; then LAST_HTTP=401; LAST_OUT='{"message":"A JSON web token could not be decoded"}'; return 1; fi
+      LAST_HTTP="$(sed -n 1p "$T_TMP/answer")"; LAST_OUT="$(sed -n 2p "$T_TMP/answer")"
+      [[ "$LAST_HTTP" =~ ^2 ]]
+    }
+    make_jwt() { APP_KEY_SIGNED="$APP_KEY"; JWT=jwt.stand-in.value; }
+    need_app_identity() { INSTALLATION_ID=77; }
+    printf 'HELD_KEYOLD=%s\n' "$(fake_token)" >"$HELD"; printf 'HELD_KEYOLD_AT=%s\n' "$(date +%s)" >>"$HELD"
+    chmod 600 "$HELD"
+    app_gh() { echo "${TOKEN:0:9} $*" >>"$T_TMP/app-gh.log"; echo "gh: Bad credentials (HTTP 401)" >&2; return 1; }
+    : >"$T_TMP/app-gh.log"
+    rc=0; out="$(cmd_key_check 2>&1)" || rc=$?
+    assert_exit 1 "$rc" "$name: a failed control"
+    assert_contains "$out" "RESULT A9 permissions FAIL attempt=refused control=failed" "$name"
+    assert_contains "$out" "note: the control failed: " "$name"
+    assert_contains "$out" "$why" "$name"
+    assert_contains "$out" "READING A9b a token issued before the key was deleted" "$name: the step went on"
+    if [[ "$name" == "more than was asked" ]]; then
+      assert_contains "$(cat "$T_TMP/app-gh.log")" "ghs_extra api -X DELETE installation/token" "$name: its token revoked"
+    fi
+  done
+}
+
+# Round 132 (owner: keep E1's identity, installation-scope and token-permission guarantees): E1's control makes the
+# same checks app_session makes, in order, and any that fails is the control's failure, with why: an installation
+# still suspended (no token asked for), an installation reaching more than the throwaway (its whole-installation
+# token revoked), a token carrying more than was asked (revoked). Every token it brings is revoked.
+test_e1s_control_keeps_its_identity_scope_and_permission_checks() {
+  local case name suspended reach extra rc_want want why revoked out rc
+  for case in "every check passes|||no|0|RESULT E1 permissions PASS attempt=refused control=ok||whole narrow" \
+    "still suspended|2026-11-02T00:00:00Z||no|1|RESULT E1 permissions FAIL|the app's installation is suspended|" \
+    "it reaches another repository||other|no|1|RESULT E1 permissions FAIL|the app must be installed on Thebigtuna88/forge-frg26-throwaway only|whole" \
+    "its token carries more|||yes|1|RESULT E1 permissions FAIL|the token GitHub issued carries more than was asked|whole narrow"; do
+    IFS='|' read -r name suspended reach extra rc_want want why revoked <<<"$case"
+    held_stubs
+    state_set E1 "refused HTTP-403"
+    state_set E1_HELD ok
+    state_set E1_AFTER none
+    printf '%s\n%s\n%s\n' "$suspended" "$reach" "$extra" >"$T_TMP/e1-case"
+    make_jwt() { JWT=jwt.stand-in.value; }
+    make_jwt_try() { JWT=jwt.stand-in.value; }
+    jwt_call() {
+      local s r e p
+      s="$(sed -n 1p "$T_TMP/e1-case")" e="$(sed -n 3p "$T_TMP/e1-case")"
+      case "$1 $2" in
+        "GET app") LAST_HTTP=200; LAST_OUT="$(jq -n -c --argjson p "$WANT_PERMS" '{id: 123456, owner: {login: "Thebigtuna88"}, slug: "frg26-app", permissions: $p}')" ;;
+        "GET app/installations"*) LAST_HTTP=200
+          LAST_OUT="$(jq -n -c --argjson p "$WANT_PERMS" --arg s "$s" '[{id: 77, account: {login: "Thebigtuna88"}, repository_selection: "selected", suspended_at: (if $s == "" then null else $s end), permissions: $p}]')" ;;
+        "POST app/installations/77/access_tokens")
+          if [[ "$3" == "{}" ]]; then r=whole p="$WANT_PERMS"; else r=narrow p="$WANT_PERMS"; fi
+          [[ "$r" != narrow || "$e" != yes ]] || p='{"administration":"write"}'
+          LAST_HTTP=201
+          LAST_OUT="$(jq -n -c --arg t "ghs_$r$(printf 'X%.0s' $(seq 1 30))" --argjson p "$p" '{token: $t, repository_selection: "selected", permissions: $p, repositories: [{full_name: "Thebigtuna88/forge-frg26-throwaway"}]}')" ;;
+      esac
+      [[ "$LAST_HTTP" =~ ^2 ]]
+    }
+    app_gh() {
+      case "$*" in
+        "api installation/repositories"*)
+          echo "$REPO"
+          [[ "$(sed -n 2p "$T_TMP/e1-case")" != other ]] || echo "Thebigtuna88/other" ;;
+        "api -X DELETE installation/token") t="${TOKEN:4:6}"; echo "${t%%X*}" >>"$T_TMP/revoked-e1" ;;
+        *) echo "gh: Bad credentials (HTTP 401)" >&2; return 1 ;;
+      esac
+    }
+    : >"$T_TMP/revoked-e1"
+    rc=0; out="$(cmd_unsuspend_check 2>&1)" || rc=$?
+    assert_exit "$rc_want" "$rc" "$name"
+    assert_contains "$out" "$want" "$name"
+    [[ -z "$why" ]] || assert_contains "$out" "note: the control failed: $why" "$name"
+    assert_eq "$(tr '\n' ' ' <"$T_TMP/revoked-e1")" "${revoked:+$revoked }" "$name: the control's tokens revoked"
+  done
 }
 
 test_a_held_token_is_revoked_whatever_its_read_says() {
@@ -3285,7 +3486,7 @@ test_unsuspend_check_keeps_a_token_it_could_not_revoke() {
   chmod 600 "$HELD"
   state_set E1 "refused HTTP-403"
   state_set E1_HELD ok
-  app_session() { :; }
+  app_session_try() { :; }
   app_gh() { echo "$REPO"; }
   revoke_token() { TOKEN=""; return 1; }
   local rc=0 out
@@ -3293,7 +3494,6 @@ test_unsuspend_check_keeps_a_token_it_could_not_revoke() {
   assert_exit 2 "$rc" "a working token that couldn't be revoked"
   assert_contains "$(cat "$HELD")" "HELD_SUSPEND=" "the token was discarded"
   revoke_token() { echo "revoke" >>"$T_TMP/calls"; TOKEN=""; return 0; }
-  fresh_req_folder "the second run" || return
   rc=0; out="$(cmd_unsuspend_check 2>&1)" || rc=$?
   assert_exit 0 "$rc"
   assert_eq "$(grep -c HELD_SUSPEND "$HELD")" 0 "removed once revoked"
@@ -3601,7 +3801,6 @@ test_key_check_keeps_the_new_key_aside_while_the_old_token_is_unsettled() {
   assert_contains "$(cat "$HELD")" "HELD_KEYOLD=" "the unsettled token was dropped"
   # Run again, the revocation now works: settled, then the new key becomes app.pem.
   revoke_token() { TOKEN=""; return 0; }
-  fresh_req_folder "the retry" || return
   rc=0
   (cmd_key_check) >/dev/null 2>&1 || rc=$?
   assert_exit 0 "$rc" "the retry"
@@ -3842,21 +4041,19 @@ test_an_inconclusive_e1_reading_survives_a_retry() {
   # running it after suspend-check stopped) can't pass on the new-token record alone; E1 completes
   # only after a whole new suspension cycle gives a reading.
   held_stubs
-  app_session() { :; }
+  app_session_try() { :; }
   state_set E1 "refused HTTP-403"
   local rc out
   for held in inconclusive pending ""; do
     if [[ -n "$held" ]]; then state_set E1_HELD "$held"; else
       grep -v '^E1_HELD ' "$STATE" >"$STATE.x"; mv "$STATE.x" "$STATE"
     fi
-    fresh_req_folder "E1_HELD '${held:-missing}'" || return
     rc=0; out="$(cmd_unsuspend_check 2>&1)" || rc=$?
     assert_exit 1 "$rc" "E1_HELD '${held:-missing}'"
     assert_contains "$out" "E1 again" "E1_HELD '${held:-missing}'"
   done
   state_set E1_HELD ok
   state_set E1_AFTER none
-  fresh_req_folder "a conclusive reading" || return
   rc=0; out="$(cmd_unsuspend_check 2>&1)" || rc=$?
   assert_exit 0 "$rc" "a conclusive reading"
   # suspend-check stores its reading's state: a near-expiry refusal is "inconclusive".
@@ -3878,7 +4075,7 @@ test_unsuspend_check_marks_e1_pending_before_using_the_held_token() {
   # Round 22, SEC-1: with a held token to read again, E1_HELD is "pending" before it is used; if that
   # can't be written nothing is used, and an earlier "ok" can't survive a run that read the token.
   held_stubs
-  app_session() { :; }
+  app_session_try() { :; }
   state_set E1 "refused HTTP-403"
   state_set E1_HELD ok
   printf 'HELD_SUSPEND=%s\nHELD_SUSPEND_AT=%s\n' "$(fake_token)" "$(( $(date +%s) - 3500 ))" >"$HELD"
@@ -3905,7 +4102,7 @@ test_unsuspending_never_overwrites_the_suspensions_reading() {
   # Round 23, C2: a token that works after unsuspending says nothing about what the suspension did:
   # an inconclusive suspension reading still means doing E1 again.
   held_stubs
-  app_session() { :; }
+  app_session_try() { :; }
   state_set E1 "refused HTTP-403"
   state_set E1_HELD inconclusive
   state_set E1_AFTER none
@@ -4070,54 +4267,6 @@ test_key_check_revokes_an_issued_token_of_any_form() {
   assert_contains "$out" "RESULT A9 permissions FAIL attempt=allowed"
   assert_contains "$(cat "$T_TMP/app-gh.log")" "app_gh ghx_QQQQ api -X DELETE installation/token" "the old key's ghx_ token revoked"
   assert_not_contains "$out" "ghx_QQQQ" "the token printed"
-}
-
-# Round 35, C1 / SEC-1: a control mints in a subshell whose output is hidden; a token it could not
-# revoke is still reported, and the control result is unchanged.
-test_a_controls_token_that_cannot_be_revoked_is_reported() {
-  load
-  local tok rc out
-  tok="ghs_control$(printf 'C%.0s' $(seq 1 30))"
-  # Registered as request_token does, named after its control (round 109: a record names only its
-  # control's own tokens), with its expiry (round 74).
-  mint_ok() {
-    TOKEN="$tok" OUTSTANDING="$OUTSTANDING $tok" ISSUED="$ISSUED $CONTROL_ID-token=$tok"
-    ISSUED_META="$CONTROL_ID-token {\"expires_at\":\"$(date -u -v+50M +%Y-%m-%dT%H:%M:%SZ)\"}
-"
-  }
-  mint_bad() { mint_ok; die "refused"; }
-  app_gh() { echo "${TOKEN:0:11} $*" >>"$T_TMP/app-gh.log"; return 1; }
-  : >"$T_TMP/app-gh.log"
-  rc=0; out="$(control_token mint_ok 2>&1)" || rc=$?
-  assert_exit 0 "$rc" "a control that minted, revocation failed"
-  assert_contains "$out" "a control's token could not be revoked"
-  assert_not_contains "$out" "$tok" "the token printed"
-  assert_contains "$(cat "$T_TMP/app-gh.log")" "ghs_control api -X DELETE installation/token"
-  fresh_req_folder "a control that failed, revocation failed" || return
-  rc=0; out="$(control_token mint_bad 2>&1)" || rc=$?
-  assert_exit 1 "$rc" "a control that failed, revocation failed"
-  assert_contains "$out" "a control's token could not be revoked"
-  # Controls: revocation works, and a read with the token then gets HTTP 401 (round 73: only that
-  # confirms it), so nothing is reported either way.
-  app_gh() {
-    echo "${TOKEN:0:11} $*" >>"$T_TMP/app-gh.log"
-    if [[ "$*" == "api -X DELETE installation/token" ]]; then echo "$TOKEN" >>"$T_TMP/revoked-ctl"; fi
-    if [[ "$*" == "api repos/$REPO --jq .full_name" ]] && grep -qxF "$TOKEN" "$T_TMP/revoked-ctl" 2>/dev/null; then
-      echo "gh: Bad credentials (HTTP 401)" >&2
-      return 1
-    fi
-  }
-  fresh_req_folder "a control that minted" || return
-  rc=0; out="$(control_token mint_ok 2>&1)" || rc=$?
-  assert_exit 0 "$rc" "a control that minted"
-  assert_eq "$out" "" "output from a control that settled"
-  fresh_req_folder "a control that failed" || return
-  rc=0; out="$(control_token mint_bad 2>&1)" || rc=$?
-  assert_exit 1 "$rc" "a control that failed"
-  assert_eq "$out" "" "output from a failed control that settled"
-  # Both controls (A9 and E1) use it; no control hides its own clean-up any more.
-  assert_eq "$(grep -c 'if control_token ' "$GT")" 2 "controls using control_token"
-  assert_eq "$(grep -c 'trap revoke_outstanding EXIT' "$GT")" 0 "a control trap that hides its clean-up"
 }
 
 test_s2c_changes_nothing_after_an_attempt_that_got_through() {
@@ -4741,7 +4890,8 @@ test_mint_reports_a_token_request_with_no_complete_answer() {
   assert_contains "$out" 'unreceived=[P1 '"$line"' {"repositories":["forge-frg26-throwaway"],"permissions":{"metadata":"read"}}'
   # Never asked again: one token request, in request_token, which mint calls once (round 60).
   assert_eq "$(grep -c 'access_tokens' <<<"$(declare -f request_token)")" 1 "request_token asks for a token more than once"
-  assert_eq "$(grep -c 'request_token' <<<"$(declare -f mint)")" 1 "mint asks for a token more than once"
+  assert_eq "$(grep -c 'request_token' <<<"$(declare -f mint_try)")" 1 "mint_try asks for a token more than once"
+  assert_eq "$(grep -c 'mint_try' <<<"$(declare -f mint)")" 1 "mint runs mint_try more than once"
   # A clear refusal (4xx) issued nothing: not reported as possibly issued.
   mint_with_curl '{"message":"Validation Failed"}' "" 422 0
   rc=0
@@ -4822,7 +4972,9 @@ test_every_token_request_goes_through_request_token() {
   assert_contains "$(source "$GT"; declare -f request_token)" "access_tokens" "the one request is not in request_token"
   assert_contains "$(source "$GT"; declare -f cmd_key_check)" "request_token" "key-check"
   assert_contains "$(source "$GT"; declare -f cmd_suspend_check)" "request_token" "suspend-check"
-  assert_contains "$(source "$GT"; declare -f mint)" "request_token" "mint"
+  # Round 132: mint's request is in mint_try, which mint calls.
+  assert_contains "$(source "$GT"; declare -f mint_try)" "request_token" "mint_try"
+  assert_contains "$(source "$GT"; declare -f mint)" "mint_try" "mint"
 }
 
 # Round 60 (C1): suspend-check, given an answer whose transfer failed after a whole token, revokes it.
@@ -4864,7 +5016,7 @@ test_key_check_and_suspend_check_stop_on_a_token_possibly_issued() {
         "POST app/installations/77/access_tokens") LAST_HTTP=201; LAST_OUT='{}' ;;
       esac
     }
-    control_token() { echo "control" >>"$T_TMP/calls"; }
+    control_request() { echo "control" >>"$T_TMP/calls"; }
     use_held() { echo "use_held" >>"$T_TMP/calls"; }
     rc=0
     out="$("$cmd" 2>&1)" || rc=$?
@@ -4875,124 +5027,6 @@ test_key_check_and_suspend_check_stop_on_a_token_possibly_issued() {
     assert_not_contains "$out" "at the latest" "$cmd"
     assert_eq "$(cat "$T_TMP/calls")" "" "$cmd went on after the answer"
   done
-}
-
-# Round 61 (SEC-1): a control (run hidden) whose token request may have issued a token never
-# received is reported by the caller, which stops.
-test_a_controls_token_possibly_issued_is_reported_and_stops_the_run() {
-  load
-  WORK="$T_TMP/work"
-  mkdir -p "$WORK"
-  app_gh() { :; }
-  # shellcheck disable=SC2089 # the record is text (JSON), never run or split
-  a_control() { UNRECEIVED='P9 2026-11-12T23:00:00Z {"repositories":["forge-frg26-throwaway"],"permissions":{"metadata":"read"}}
-'; die "the token request got no usable answer"; }
-  local out rc=0
-  out="$(control_token a_control 2>&1; echo "went on")" || rc=$?
-  assert_exit 2 "$rc"
-  # Round 110: only its status travels, so the token is named as request_token names it, in general
-  # words: at most what the installation reaches, its send time not passed on.
-  assert_contains "$out" "TOKEN control1-token1 possibly issued, never received"
-  assert_contains "$out" "repositories every repository the installation is on; permissions the installation's $WANT_PERMS"
-  assert_contains "$out" "its expiry is unknown"
-  assert_contains "$out" "its control doesn't pass on when the request was sent"
-  assert_not_contains "$out" "went on"
-}
-
-# Round 62 (C1, SEC-1), then round 110: a control holds no pipe or file to hand anything over
-# through; one that closes every descriptor it has still reports by its exit status, and the caller
-# still stops for a token possibly never received. No file is left behind.
-test_a_control_that_closes_its_descriptors_still_reports_by_its_status() {
-  load
-  WORK="$T_TMP/work"
-  mkdir -p "$WORK"
-  app_gh() { :; }
-  # shellcheck disable=SC2089 # the record is text (JSON), never run or split
-  lost_record() { exec 3>&- 4>&- 5>&- 6>&- 7>&- 8>&- 9>&-; UNRECEIVED='P9 2026-11-12T23:00:00Z {"permissions":{"metadata":"read"}}
-'; die "the token request got no usable answer"; }
-  local out rc=0
-  out="$(control_token lost_record 2>&1; echo "went on")" || rc=$?
-  assert_exit 2 "$rc"
-  assert_contains "$out" "TOKEN control1-token1 possibly issued, never received"
-  # Owner, 2026-11-24 (round 98): its issue time is unknown, so no expiry is stated from the request.
-  assert_contains "$out" "its expiry is unknown: GitHub gives such a token one hour from when it issues it" "the expiry of a token never received"
-  assert_not_contains "$out" "within an hour of the request" "an expiry stated from the request"
-  assert_not_contains "$out" "went on"
-  assert_eq "$(find "$WORK" -name 'control.*')" "" "a control's record file left behind"
-}
-
-# Round 64 (C1): a control's token it couldn't revoke is reported when a stop comes during the
-# control. Round 74: the stop acts at once; the clean-up collects the control's record.
-test_a_controls_unrevoked_token_is_reported_when_a_stop_comes_during_it() {
-  local out rc=0
-  out="$(/bin/bash -p -c '
-    source "$1"; WORK="$2"; mkdir -p "$WORK"
-    app_gh() { return 1; }
-    cleanup() { control_collect; echo "parent cleanup"; }
-    a_control() { OUTSTANDING="$(printf "gh%s_" s)QQQQQQQQQQQQQQQQQQQQQQQQQQQQQQ"; kill -TERM $$; return 0; }
-    control_token a_control
-    echo continued' _ "$GT" "$T_TMP/work" 2>&1)" || rc=$?
-  assert_exit 143 "$rc"
-  assert_contains "$out" "a control's token could not be revoked"
-  assert_not_contains "$out" "continued"
-}
-
-# Round 64, the same class: a record the control could not hand over is reported when a stop comes
-# during the control too (round 74: by the clean-up).
-test_a_lost_control_record_is_reported_when_a_stop_comes_during_it() {
-  local out rc=0
-  out="$(/bin/bash -p -c '
-    source "$1"; WORK="$2"; mkdir -p "$WORK"
-    app_gh() { :; }
-    cleanup() { control_collect; echo "parent cleanup"; }
-    a_control() { exec 3>&-; UNRECEIVED="P9 2026-11-12T23:00:00Z {}
-"; kill -TERM $$; exit 2; }
-    control_token a_control
-    echo continued' _ "$GT" "$T_TMP/work" 2>&1)" || rc=$?
-  assert_exit 143 "$rc"
-  # Round 110: reported by its status (bit 8), in general words.
-  assert_contains "$out" "control1-token1 possibly issued, never received"
-  assert_not_contains "$out" "continued"
-}
-
-# Round 65 (C1): a signal that reaches a control while its exit clean-up runs (closing the window
-# signals every process) doesn't cut it short: a token it couldn't revoke is still reported.
-test_a_signal_during_a_controls_clean_up_still_reports_its_token() {
-  local out rc=0
-  out="$(/bin/bash -p -c '
-    source "$1"; WORK="$2"; mkdir -p "$WORK"
-    a_control() {
-      OUTSTANDING=" dummy-token"
-      resume_signals
-      # The signal arrives while the control settles its token (round 73: settle_tokens), which then
-      # does not confirm it.
-      settle_tokens() { /bin/sh -c "kill -TERM \$PPID"; /bin/sleep 1; }
-      sleep() { :; }
-      return 0
-    }
-    control_token a_control; echo "control_token status=$?"' _ "$GT" "$T_TMP/work" 2>&1)" || rc=$?
-  assert_contains "$out" "a control's token could not be revoked" "the unrevoked token went unreported"
-  # The control got its token (status 0), as control_token reports it, with the warning.
-  assert_contains "$out" "control_token status=0"
-}
-
-# Round 63 (C1): a signal while a control runs never loses the record it hands over: the clean-up
-# (round 74: which collects the control's record) still reports it whole.
-test_a_signal_while_a_controls_record_comes_in_keeps_it() {
-  local out rc=0
-  out="$(/bin/bash -p -c '
-    source "$1"; WORK="$2"; mkdir -p "$WORK"
-    app_gh() { :; }
-    cleanup() { control_collect; echo "CLEANUP REPORTED=<$UNRECEIVED_LABELS>"; }
-    a_control() { UNRECEIVED="P9 2026-11-12T23:00:00Z {}
-"; kill -TERM $$; /bin/sleep 1; exit 2; }
-    control_token a_control
-    echo continued' _ "$GT" "$T_TMP/work" 2>&1)" || rc=$?
-  assert_exit 143 "$rc"
-  # Round 110: by its status, in general words (its own label and send time don't travel).
-  assert_contains "$out" "TOKEN control1-token1 possibly issued, never received"
-  assert_contains "$out" "CLEANUP REPORTED=< control1-token1>"
-  assert_not_contains "$out" "continued"
 }
 
 # Round 60 (SEC-1): a signal as an attempt succeeds waits until GitHub's answer is shown and the
@@ -5249,14 +5283,14 @@ test_with_timeout_stops_the_real_command_under_a_function() {
 }
 
 # Round 72 (SEC-1): every other command's clean-up, with budgets short enough to test: a copy of
-# the script with only its budget lines changed (CALL_SECS 1, REVOKE_SECS 3, CLEANUP_SECS 6, and
-# from round 74 CONTROL_SECS 12). Three tokens of the run's own, none revoked yet: token1 in use,
+# the script with only its budget lines changed (CALL_SECS 1, REVOKE_SECS 3, CLEANUP_SECS 6).
+# Three tokens of the run's own, none revoked yet: token1 in use,
 # tokens 2 and 3 set aside. $T_TMP/hang lists what never answers: "app <n>" (every call with token
 # n), "app all", "call <text>" (an app call containing it) or "owner <text>" (an owner call
 # containing it). Other calls answer at once: nothing open, and a read with a revoked token gets
 # HTTP 401, unless $T_TMP/works lists that token's number. $T_TMP/delete-fails lists tokens whose
 # revocation GitHub refuses, $T_TMP/expired tokens a read gets HTTP 401 with anyway (expired). A
-# token request (a control's) is answered with token 4. Each token's expiry, as GitHub gives it
+# token request is answered with token 4. Each token's expiry, as GitHub gives it
 # when it issues it: $T_TMP/expiry-<n> (seconds from now, or "none"), else 50 minutes ahead.
 cleanup_stubs() {
   short_copy
@@ -5311,16 +5345,15 @@ cleanup_stubs() {
 }
 
 # The script with only its budget lines changed, sourced: CALL_SECS 1, REVOKE_SECS 3, CLEANUP_SECS 6,
-# CONTROL_SECS 12 (round 74), PUSH_SECS 2 and CLONE_SECS 3 (round 75).
+# PUSH_SECS 2 and CLONE_SECS 3 (round 75).
 short_copy() { # [-e <sed expression>…] — a test's own changes to the copy, after the short budgets
   local short="$T_TMP/github-throwaway-short.sh"
   sed -e 's/^readonly CALL_SECS=20 /readonly CALL_SECS=1 /' -e 's/^readonly REVOKE_SECS=90 /readonly REVOKE_SECS=3 /' \
-    -e 's/^readonly CLEANUP_SECS=180 /readonly CLEANUP_SECS=6 /' -e 's/^readonly CONTROL_SECS=240 /readonly CONTROL_SECS=12 /' \
+    -e 's/^readonly CLEANUP_SECS=180 /readonly CLEANUP_SECS=6 /' \
     -e 's/^readonly PUSH_SECS=60 /readonly PUSH_SECS=2 /' -e 's/^readonly CLONE_SECS=120 /readonly CLONE_SECS=3 /' \
     -e "s#^readonly APP_API_CURL=\"/usr/bin/curl\" #readonly APP_API_CURL=\"$T_TMP/bin/curl\" #" "$@" "$GT" >"$short"
   # shellcheck source=tests/permissions/github-throwaway.sh
   source "$short"
-  test_req_folder
   # The clean-up runs in each stopped run's own subshell; here, the exit trap sourcing installs
   # would end a test that crashed with the clean-up's status, which can be 0 (a crash reported as
   # a pass, round 74).
@@ -5350,8 +5383,7 @@ stopped_run_cleanup() { # <rc> <set-up> [after]
     # them reset, and bash's own handling of TERM then acts at once even inside a command
     # substitution, which a real run never does.
     if declare -F stop_traps >/dev/null; then stop_traps; fi
-    test_req_folder
-    eval "$2"
+      eval "$2"
     TOKEN="$t1"
     OUTSTANDING=" $t1 $t2 $t3"
     ISSUED=" token1=$t1 token2=$t2 token3=$t3"
@@ -5371,6 +5403,15 @@ token3 $(stub_meta 3)
   wait "$pid" 2>/dev/null || RC=$?
   SECS=$(($(date +%s) - start))
   OUT="$(cat "$T_TMP/cleanup.out")"
+}
+
+# A failing case's clean-up output (OUT, RC, SECS from stopped_run_cleanup) as "  # " lines, which run_tests
+# keeps (round 131, owner: a targeted diagnosis): the stand-in tokens, and anything shaped like a GitHub token,
+# replaced first; at most 80 lines.
+shown_out() { # <case name>
+  printf '  # %s: the clean-up ended with status %s after %ss; its output:\n' "$1" "$RC" "$SECS"
+  printf '%s\n' "$OUT" | sed -E -e "s/$(cleanup_token 1)/<stand-in token 1>/g" -e "s/$(cleanup_token 2)/<stand-in token 2>/g" \
+    -e "s/$(cleanup_token 3)/<stand-in token 3>/g" -e 's/gh[opsur]_[A-Za-z0-9_]+/<token-shaped text>/g' -e 's/^/  # | /' | head -n 80
 }
 
 test_a_hung_tidy_up_call_never_keeps_the_tokens_from_their_revocation() {
@@ -5578,44 +5619,6 @@ test_a_request_given_no_time_is_not_counted_as_sent() {
   assert_not_contains "$out" "still outstanding" "revoke_outstanding: every token revoked"
 }
 
-# Round 73 (C1, SEC-1): a control's token stays in its control, which revokes it and confirms the
-# revocation with a read (HTTP 401), retrying within its own share; the run is told only its name
-# and its state, and names it in the clean-up's last line. A control that ends without telling
-# leaves it NOT confirmed. The control never touches the run's own tokens.
-test_a_controls_token_is_confirmed_in_its_control_and_named_in_the_last_line() {
-  local case name works hang after rc_want want n
-  for case in "confirmed||||0|CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3 control1-token4; NOT confirmed: none; nothing left undone" \
-    "still works after its revocation|4|||1|CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): token1 token2 token3; NOT confirmed: control1-token4;" \
-    "its checks hang||app 4||1|CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): token1 token2 token3; NOT confirmed: control1-token4;" \
-    "the control ends without telling|||vanish|1|CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): token1 token2 token3; NOT confirmed: control1 (no result);"; do
-    IFS='|' read -r name works hang after rc_want want <<<"$case"
-    cleanup_stubs
-    printf '%s\n' "$works" >"$T_TMP/works"
-    printf '%s\n' "$hang" >"$T_TMP/hang"
-    control_cmd() { request_token '{}'; }
-    # Killed outright, so its exit trap never runs (bash 3.2 has no BASHPID: a child kills it).
-    vanish_cmd() { request_token '{}'; /bin/sh -c 'kill -KILL $PPID'; /bin/sleep 1; }
-    if [[ "$after" == vanish ]]; then after="control_token vanish_cmd || true"; else after="control_token control_cmd || true"; fi
-    stopped_run_cleanup 0 "" "$after"
-    assert_exit "$rc_want" "$RC" "$name: the run's status (137: still running after 20s)"
-    ((SECS <= REVOKE_SECS + CLEANUP_SECS + 3)) || _t_fail "$name: took ${SECS}s, over the control's ${REVOKE_SECS}s and the clean-up's ${CLEANUP_SECS}s"
-    assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "$want" "$name"
-    assert_not_contains "$OUT" "$(cleanup_token 4)" "$name: the control's token printed"
-    for n in 1 2 3; do
-      assert_eq "$(grep -c "^app_gh $n api -X DELETE installation/token" "$T_TMP/calls")" 1 "$name: the run's token$n revoked by the control too"
-    done
-    if [[ "$after" != *vanish* ]]; then
-      assert_contains "$(cat "$T_TMP/calls")" "app_gh 4 api repos/$REPO --jq .full_name" "$name: the control's token checked by a read"
-    fi
-  done
-  # Retried within the control's share: more than once, never past it.
-  cleanup_stubs
-  echo 4 >"$T_TMP/works"
-  stopped_run_cleanup 0 "" "control_token control_cmd || true"
-  n="$(grep -c '^app_gh 4 api -X DELETE installation/token' "$T_TMP/calls")"
-  ((n >= 2 && n <= 3)) || _t_fail "the control's revocation tried $n times, not 2 or 3"
-}
-
 # Round 73 (C2): a tidy-up that fails on a normal finish (cmd_tests, cmd_ptests, env-tests tidy up
 # themselves) is named in the last line too, which then never says DONE.
 test_a_tidy_up_failure_on_a_normal_finish_is_in_the_last_line() {
@@ -5636,1814 +5639,20 @@ test_a_tidy_up_failure_on_a_normal_finish_is_in_the_last_line() {
 }
 
 # Round 74 (C1, SEC-1): every request a control makes has a time limit (E1's control reads what the
-# whole installation reaches), and so does the control as a whole.
+# whole installation reaches). Round 132: the controls are control_request and the try forms, in the step's
+# own shell, so each of their requests has its own limit, as every other request.
 test_every_request_a_control_makes_is_bounded() {
   load
   local f bad
   for f in app_session load_app need_app_identity make_jwt need_installation_scope mint mint_token request_token \
-    revoke_token control_exit settle_tokens token_refused revocation_judged; do
+    revoke_token settle_tokens token_refused revocation_judged control_request app_session_try load_app_try \
+    need_app_identity_try make_jwt_try need_installation_scope_try mint_try mint_token_try; do
     bad="$(declare -f "$f" | grep -E '(^|[^_a-z])(app_gh|owner_gh|gh|curl) ' | grep -v 'with_timeout' || true)"
     assert_eq "$bad" "" "$f: a request without a time limit"
   done
   # shellcheck disable=SC2016 # the literal source text is what's searched for
   assert_contains "$(declare -f jwt_call)" '--max-time "$CALL_SECS"' "the app's own requests"
   end_stand_in_run
-}
-
-# Round 74 (C1, SEC-1): a control that hangs can't hold the run: a hung request ends by its limit; a
-# control whose work outlasts its share is told to stop and still settles its token; one that
-# can't be stopped is stopped outright at CONTROL_SECS, its token NOT confirmed, the clean-up
-# INCOMPLETE. The run's own tokens are settled either way. Round 127f: its keeper stops only the
-# control itself; the sleep it started goes on (an open limit, said), so the test ends it.
-test_a_hanging_control_is_bounded_and_its_token_settled() {
-  local case name hang cmd rc_want want note
-  scope_cmd() { need_installation_scope; }
-  loop_cmd() { request_token '{}'; while :; do with_timeout "$CALL_SECS" /bin/sleep 600; done; }
-  # shellcheck disable=SC2016 # the sleep's own shell expands $$ and $1
-  stuck_cmd() { request_token '{}'; /bin/sh -c 'echo $$ >"$1"; exec /bin/sleep 600' _ "$T_TMP/stuck-pid"; }
-  # A request of the control's that hangs stops the run too, once the control has settled its token
-  # (round 75, C1).
-  for case in "its installation read hangs|call installation/repositories|scope_cmd|2|CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3 control1-token4; NOT confirmed: none; nothing left undone|STOPPED: a request of control1's got no answer within its limit" \
-    "its work outlasts its share||loop_cmd|0|CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3 control1-token4; NOT confirmed: none; nothing left undone|control1's work took longer than its share" \
-    "it can't be told to stop||stuck_cmd|1|CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): token1 token2 token3; NOT confirmed: control1 (no result);|control1 did not end in time and was stopped outright"; do
-    IFS='|' read -r name hang cmd rc_want want note <<<"$case"
-    cleanup_stubs
-    assert_eq "${CONTROL_SECS:-none}" 12 "the short budget for a control"
-    printf '%s\n' "$hang" >"$T_TMP/hang"
-    stopped_run_cleanup 0 "" "control_token $cmd || true"
-    assert_exit "$rc_want" "$RC" "$name: the run's status (137: still running after 20s)"
-    ((SECS <= ${CONTROL_SECS:-0} + CLEANUP_SECS + 3)) || _t_fail "$name: took ${SECS}s, over the control's ${CONTROL_SECS:-unset}s and the clean-up's ${CLEANUP_SECS}s"
-    assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "$want" "$name"
-    [[ -z "$note" ]] || assert_contains "$OUT" "$note" "$name"
-    assert_not_contains "$OUT" "$(cleanup_token 4)" "$name: the control's token printed"
-    stuck_end "$name"
-  done
-}
-
-# Round 127f: what a stuck control started (its sleep) is not stopped by its keeper: it is still
-# running, never suspended, and the run said so; the test then ends it.
-stuck_end() { # <case name> [signal: TERM, or KILL for a sleep started where TERM is ignored]
-  local p st
-  [[ -s "$T_TMP/stuck-pid" ]] || return 0
-  p="$(cat "$T_TMP/stuck-pid")"
-  rm -f "$T_TMP/stuck-pid"
-  st="$(ps -o stat= -p "$p" 2>/dev/null)"
-  [[ -n "$st" && "$st" != T* ]] || _t_fail "$1: the sleep the control started: state [$st], not running"
-  assert_contains "$OUT" "note: what control1 started is not stopped here" "$1"
-  end_helper "$p" "$1: the sleep the control started" "${2:-TERM}"
-}
-# A process the test tracked (by number) is gone, reaped, within <seconds> (default 3): else a failure.
-gone_within() { # <pid> <what> [seconds]
-  local n=$((${3:-3} * 10)) st
-  [[ -n "$1" ]] || return 0
-  while st="$(ps -o stat= -p "$1" 2>/dev/null)" && [[ -n "$st" ]]; do
-    ((n-- > 0)) || { _t_fail "$2 ($1): still there [$st]"; return 0; }
-    /bin/sleep 0.1
-  done
-}
-# A test's own helper process, by the number the test tracked (never found by name), ended at the test's
-# end (round 127f, owner): one that has already ended and been reaped is fine; one that can't be
-# signalled while it exists, is still running 2s after the signal, or has ended but is not yet reaped
-# then (a zombie), is a failure, never ignored.
-end_helper() { # <pid> <what> [signal]
-  local n=20 st
-  [[ -n "$1" ]] || return 0
-  if ! kill -"${3:-TERM}" "$1" 2>/dev/null; then
-    if kill -0 "$1" 2>/dev/null; then _t_fail "$2 ($1): it exists but could not be sent ${3:-TERM}"; fi
-    return 0
-  fi
-  while st="$(ps -o stat= -p "$1" 2>/dev/null)" && [[ -n "$st" ]]; do
-    if ((n-- <= 0)); then
-      if [[ "$st" == Z* ]]; then
-        _t_fail "$2 ($1): ended but not reaped 2s after ${3:-TERM}"
-      else
-        _t_fail "$2 ($1): still running 2s after ${3:-TERM} [$st]"
-      fi
-      return 0
-    fi
-    /bin/sleep 0.1
-  done
-}
-
-# Round 74 (C1, SEC-1): a stop during a control reaches the run's clean-up at once and starts no
-# new test action; the control is told to stop and settles its own token meanwhile, and the whole
-# ends within the clean-up's cap. A control that can't be told to stop is stopped outright by that
-# cap, its token NOT confirmed.
-test_a_stop_during_a_control_reaches_the_clean_up_at_once() {
-  local case name cmd rc_want want first
-  loop_cmd() { request_token '{}'; while :; do with_timeout "$CALL_SECS" /bin/sleep 600; done; }
-  # shellcheck disable=SC2016 # the sleep's own shell expands $$ and $1
-  stuck_cmd() { request_token '{}'; /bin/sh -c 'echo $$ >"$1"; exec /bin/sleep 600' _ "$T_TMP/stuck-pid"; }
-  for case in "the control is told to stop|loop_cmd|143|CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3 control1-token4; NOT confirmed: none; nothing left undone" \
-    "the control can't be told to stop|stuck_cmd|143|CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): token1 token2 token3; NOT confirmed: control1 (no result);"; do
-    IFS='|' read -r name cmd rc_want want <<<"$case"
-    cleanup_stubs
-    # shellcheck disable=SC2016 # run inside the stopped run: $PPID there is the run itself
-    stopped_run_cleanup 0 "" '/bin/sh -c "/bin/sleep 1; date +%s >$T_TMP/stop-at; kill -TERM \$PPID" & control_token '"$cmd"'; echo "NEXT TEST ACTION"'
-    assert_exit "$rc_want" "$RC" "$name: the run's status (137: still running after 20s)"
-    ((SECS <= 1 + CLEANUP_SECS + 3)) || _t_fail "$name: ${SECS}s, over the clean-up's ${CLEANUP_SECS}s after the stop"
-    assert_not_contains "$OUT" "NEXT TEST ACTION" "$name: a test action after the stop"
-    first="$(grep -m 1 'app_gh 1 api -X DELETE installation/token' "$T_TMP/timeline" | cut -d' ' -f1)"
-    if [[ -z "$first" ]] || (($(cat "$T_TMP/stop-at") + 2 < first)); then
-      _t_fail "$name: the clean-up's first revocation came at ${first:-never}, not within 2s of the stop at $(cat "$T_TMP/stop-at")"
-    fi
-    assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "$want" "$name"
-    stuck_end "$name"
-  done
-}
-
-# Round 127 (owner; evidence 292, 294): bash 3.2's read of a pipe can drop the last byte of the line
-# it returns when a trap runs during that read. The control's pipe is read only by control_line_read,
-# which control_line runs in a subshell that ignores HUP, INT and TERM.
-test_a_controls_pipe_is_read_only_where_no_trap_can_run() {
-  local f readers=""
-  load
-  end_stand_in_run
-  while IFS= read -r f; do
-    [[ "$(declare -f "$f")" != *"<&8"* ]] || readers="$readers $f"
-  done < <(sed -n -E 's/^([a-z_][a-z0-9_]*)\(\) \{.*/\1/p' "$GT")
-  assert_eq "$readers" " control_line_read" "the functions that read the control's pipe"
-  assert_contains "$(declare -f control_line 2>&1)" "\$(trap '' HUP INT TERM; exec 7>&- 9>&-; control_line_read \"\$1\")" "control_line's subshell"
-}
-
-# Round 127 (owner): control_line takes a line only whole, with its newline, and ends by its deadline
-# whatever comes: a line, a line with no newline before the pipe's end, the end and nothing, nothing in
-# time, half a line and then nothing in time. bash 3.2's read gives 1 at its timeout as at the pipe's
-# end, and drops a half line then: a timeout is told by the wait (2s here).
-test_control_line_takes_only_a_whole_line_and_ends_by_its_deadline() {
-  local case name writer want_rc want_line waits start took w
-  load
-  end_stand_in_run
-  for case in "a whole line|printf 'CONTROL control1 status 81\\n'; /bin/sleep 4|0|CONTROL control1 status 81|" \
-    "no newline, then the end|printf 'CONTROL control1 pid 4242'|1|CONTROL control1 pid 4242|" \
-    "the end, nothing|:|1||" \
-    "nothing in time|/bin/sleep 4|1||waits" \
-    "half a line, then nothing in time|printf 'CONTROL control1 sta'; /bin/sleep 4|1||waits"; do
-    IFS='|' read -r name writer want_rc want_line waits <<<"$case"
-    CL_RC="" CL_LINE=""
-    exec 8< <(eval "$writer")
-    w=$!
-    start="$(date +%s)"
-    control_line 2
-    took=$(($(date +%s) - start))
-    exec 8<&-
-    kill_tree "$w"
-    assert_eq "$CL_RC|$CL_LINE" "$want_rc|$want_line" "$name: the read's status and line (3: cut)"
-    ((took <= 3)) || _t_fail "$name: took ${took}s, over its 2s"
-    [[ -z "$waits" ]] || ((took >= 1)) || _t_fail "$name: ended at once (${took}s), not by its 2s"
-  done
-}
-
-# Round 127 (owner): what control_line's subshell sends back is used only if its framing (an end
-# mark), its byte count and its status all agree; anything else is a cut line (3), its text unused.
-test_control_line_uses_only_what_comes_back_whole() {
-  local case name sent want_rc want_line
-  load
-  end_stand_in_run
-  for case in "whole|0:26:CONTROL control1 status 81.|0|CONTROL control1 status 81" \
-    "its last byte lost|0:26:CONTROL control1 status 8.|3|" \
-    "a byte lost inside|0:26:CONTROL control1 sttus 81.|3|" \
-    "its end mark lost|0:26:CONTROL control1 status 81|3|" \
-    "its count lost|0::CONTROL control1 status 81.|3|" \
-    "its status not a number|x:26:CONTROL control1 status 81.|3|" \
-    "an end mark alone|.|3|" \
-    "nothing|<nothing>|3|" \
-    "colons and an end mark in the line|0:6:a:b:c..|0|a:b:c." \
-    "a half line at the pipe's end|1:5:CONTR.|1|CONTR"; do
-    IFS='|' read -r name sent want_rc want_line <<<"$case"
-    [[ "$sent" != "<nothing>" ]] || sent=""
-    control_line_read() { printf '%s' "$sent"; }
-    CL_RC="" CL_LINE=""
-    control_line 1
-    assert_eq "$CL_RC|$CL_LINE" "$want_rc|$want_line" "$name: the status and line (3: cut)"
-  done
-}
-
-# Round 127 (owner): a status line cut on its way back from control_line's subshell is no result:
-# the control stays pending, its tokens NOT confirmed.
-# Round 129 (owner, review round 115's C1/SEC-1): the keeper's end line comes first (read once; the status
-# after it); a status alone, whole, is no result too, though nothing was cut.
-# Round 130 (owner, review round 116's C1/SEC-1): the pipe is read on after the status, to its end: anything after
-# a whole pair (another status, another control's line, a keeper's note) is no result, and so is a pipe whose
-# end is not reached by the cap (its writer still there: "open"). The reads are served in order, then the
-# pipe's end (status 1, nothing).
-test_a_status_line_cut_on_its_way_back_is_no_result() {
-  local case name reads want partial wrap cap
-  load
-  end_stand_in_run
-  for case in "whole|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 81.|yes||" \
-    "a byte short|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 8.|none|1|" \
-    "its end mark lost|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 81|none|1|" \
-    "its end line a byte short (round 129)|0:30:CONTROL control1 ended exit 8.;0:26:CONTROL control1 status 81.|none|1|" \
-    "its status alone, whole (round 129)|0:26:CONTROL control1 status 81.|none||" \
-    "its pair, then another status (round 130)|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 81.;0:26:CONTROL control1 status 81.|none||" \
-    "its pair, then another control's line (round 130)|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 81.;0:26:CONTROL control2 status 81.|none||" \
-    "its pair, then its keeper's note (round 130)|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 81.;0:29:CONTROL control1 failed write.|none||" \
-    "its pair, its pipe's end not reached by the cap (round 130)|0:30:CONTROL control1 ended exit 81.;0:26:CONTROL control1 status 81.|none||open"; do
-    IFS='|' read -r name reads want partial wrap <<<"$case"
-    printf '%s\n' "$reads" | tr ';' '\n' >"$T_TMP/reads"
-    rm -f "$T_TMP/reads-n"
-    # In control_line's subshell: how many reads it has served is kept in a file.
-    control_line_read() {
-      local n=0 r
-      [[ ! -e "$T_TMP/reads-n" ]] || n="$(cat "$T_TMP/reads-n")"
-      echo $((n + 1)) >"$T_TMP/reads-n"
-      r="$(sed -n "$((n + 1))p" "$T_TMP/reads")"
-      if [[ -n "$r" ]]; then printf '%s' "$r"; return 0; fi
-      [[ "$wrap" != open ]] || /bin/sleep 0.2
-      printf '1:0:.'
-    }
-    CONTROL_NAME=control1 CONTROL_MINTED_AT=3 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED=""
-    CONTROL_UNREC="" UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_WRAP=""
-    CONTROL_GONE="" CONTROL_EOF=""
-    # Its writer gone (no number), or still there (this shell's own).
-    [[ "$wrap" != open ]] || CONTROL_WRAP=$$
-    cap=$((SECONDS + 3))
-    while control_read "$cap"; do :; done
-    control_judge control1 >/dev/null
-    if [[ "$want" == yes ]]; then
-      assert_eq "$CONTROL_CONFIRMED|$CONTROL_PARTIAL|$CONTROL_EOF" " control1-token4||1" "$name: the result, cut, its end read"
-    else
-      assert_eq "$CONTROL_CONFIRMED|$CONTROL_UNCONFIRMED|$CONTROL_PENDING|$CONTROL_PARTIAL" "|| control1|$partial" "$name: no result"
-    fi
-  done
-}
-
-# Round 127: a status the wrapper writes just after a read of the pipe timed out, as it ends, is still
-# read: once the wrapper is gone, what it wrote is read to the pipe's end (here the timeout is a
-# stand-in's, the wrapper already gone with its line in the pipe).
-test_a_status_written_as_a_read_times_out_is_still_read() {
-  local reads=0
-  load
-  end_stand_in_run
-  exec 8< <(printf 'CONTROL control1 ended exit 81\nCONTROL control1 status 81\n')
-  CONTROL_WRAP=$!
-  while kill -0 "$CONTROL_WRAP" 2>/dev/null; do /bin/sleep 0.1; done
-  eval "real_$(declare -f control_line)"
-  control_line() { # the first read: nothing within its second
-    reads=$((reads + 1))
-    if [[ $reads -eq 1 ]]; then CL_RC=1 CL_LINE=""; return 0; fi
-    real_control_line "$@"
-  }
-  CONTROL_NAME=control1 CONTROL_MINTED_AT=3 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED=""
-  CONTROL_UNREC="" UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" CONTROL_LINES="" CONTROL_PARTIAL=""
-  while control_read $((SECONDS + 3)); do :; done
-  exec 8<&-
-  control_judge control1 >/dev/null
-  assert_eq "$CONTROL_CONFIRMED|$CONTROL_PARTIAL" " control1-token4|" "the status in the pipe after the timed-out read"
-}
-
-# Round 127f (owner): keeper tests. keeper_trace, after short_copy: a fresh request folder (the
-# control is control1 each time), the keeper's trace folder and a named pipe for each hold point
-# named: the keeper says "at <point>" in its trace there and waits for one byte on it (release).
-keeper_trace() { # [hold point…]
-  local h
-  CONTROL_REQ="$(mktemp -d "$T_TMP/req.XXXXXX")"
-  CONTROL_TRACE="$T_TMP/trace"
-  rm -rf "$CONTROL_TRACE"
-  mkdir -m 700 "$CONTROL_TRACE"
-  : >"$CONTROL_TRACE/trace"
-  for h in "$@"; do mkfifo -m 600 "$CONTROL_TRACE/hold.$h"; done
-  CONTROL_NAME=control1 CONTROLS=1 MINTED=0 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED=""
-  UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN=""
-  WORK="$T_TMP/work"
-  mkdir -p "$WORK"
-  chmod 700 "$WORK"
-}
-until_traced() { # <line> [seconds] — 0 once the keeper's trace has that line
-  local n=$((${2:-5} * 10))
-  while ! grep -qx -- "$1" "$CONTROL_TRACE/trace" 2>/dev/null; do
-    ((n-- > 0)) || return 1
-    /bin/sleep 0.1
-  done
-}
-keeper_child() { sed -n 's/^keeper [0-9]* child \([0-9]*\)$/\1/p' "$CONTROL_TRACE/trace"; }
-# A held keeper's release, bounded: the hold pipe's non-blocking open fails while no keeper is held
-# there, so it is retried for 5s, then fails clearly instead of waiting for a reader that never comes.
-# shellcheck disable=SC2016 # perl, not shell
-RELEASE_PL='my ($h, $end) = (undef, time + 5); until (sysopen($h, $ARGV[0], O_WRONLY | O_NONBLOCK)) { exit 1 if time >= $end; select(undef, undef, undef, 0.1) } exit(syswrite($h, q(x)) == 1 ? 0 : 1)'
-release() { /usr/bin/perl -MFcntl -e "$RELEASE_PL" "$CONTROL_TRACE/hold.$1" || { _t_fail "release $1: no keeper held there within 5s"; return 1; }; }
-until_state() { # <pid> <state letter> [seconds] — 0 once ps shows the process in that state
-  local n=$((${3:-5} * 10)) st
-  while :; do
-    st="$(ps -o stat= -p "$1" 2>/dev/null)"
-    [[ "$st" != "$2"* ]] || return 0
-    ((n-- > 0)) || return 1
-    /bin/sleep 0.1
-  done
-}
-keeper_read() { # [seconds] — the keeper's lines, until its status or its end
-  local cap=$((SECONDS + ${1:-20}))
-  while control_read "$cap" 2; do :; done
-}
-no_kill_after_collect() { # <case name> <control's number> — no signal after the waitpid that collected it
-  local after
-  after="$(sed -n "/^waitpid $2\$/,\$p" "$CONTROL_TRACE/trace")"
-  [[ -n "$after" ]] || _t_fail "$1: the keeper never collected $2"
-  assert_not_contains "$after" "kill " "$1: a signal after the control was collected"
-}
-# For short_copy -e (round 127g): the copy's control waits, before its own start checks, until the test
-# makes $T_TMP/fail-now, so its keeper has found it alive (its pid line comes first) whatever follows.
-control_waits_sed() { printf '%s' "s#^      close_inherited || exit #      until [[ -e $T_TMP/fail-now ]]; do /bin/sleep 0.1; done; close_inherited || exit #"; }
-# Round 127g (owner, SEC-1): a keeper's start that failed ends its control at once: its line, then KILL to
-# its own child (waitpid found it not yet collected), that child's end by the signal and its status, within
-# 3s of <start>; one signal, none after the collection; nothing ran, no result; the control and the keeper
-# gone.
-startup_killed() { # <case name> <why> <start, in SECONDS>
-  local k c
-  k="$(sed -n 's/^keeper \([0-9]*\) child [0-9]*$/\1/p' "$CONTROL_TRACE/trace")"
-  c="$(keeper_child)"
-  assert_eq "$CONTROL_LINES" "$(printf 'CONTROL control1 %s\n' "failed $2" 'sent kill startup' 'ended signal 9' 'status 137')"$'\n' "$1: the keeper's lines"
-  ((SECONDS - $3 <= 3)) || _t_fail "$1: the control's end came $((SECONDS - $3))s after its start"
-  assert_eq "$(grep -c '^kill ' "$CONTROL_TRACE/trace")" 1 "$1: the keeper's signals"
-  assert_contains "$(cat "$CONTROL_TRACE/trace")" "kill KILL 1" "$1: its KILL, sent"
-  no_kill_after_collect "$1" "$c"
-  [[ ! -e "$T_TMP/ran" ]] || _t_fail "$1: the control ran"
-  assert_eq "$CONTROL_RC" "" "$1: a result"
-  gone_within "$c" "$1: the control"
-  gone_within "$k" "$1: its keeper"
-}
-# The gate's write end held by the keeper twice, on 6 and on a descriptor its closing left (bash's own for
-# the gate's process substitution, 63), in lsof's view taken while it was held at "own" ($T_TMP/lsof-all):
-# so a start that fails really has the gate kept open by something other than 6 (round 127g, SEC-1).
-gate_held_twice() { # <case name>
-  local k c a holders n high=""
-  k="$(sed -n 's/^keeper \([0-9]*\) child [0-9]*$/\1/p' "$CONTROL_TRACE/trace")"
-  c="$(keeper_child)"
-  a="$(awk -v c="$c" '$2 == c && $4 ~ /^0/ && $5 == "PIPE" { print $NF }' "$T_TMP/lsof-all" | sed 's/^->//')"
-  [[ "$a" == 0x* ]] || { _t_fail "$1: the control's fd 0 is not a pipe in lsof's view"; return 0; }
-  holders="$(awk -v a="$a" -v k="$k" '$2 == k && $5 == "PIPE" && $6 == a { f = $4; sub(/[a-z]+$/, "", f); print f }' "$T_TMP/lsof-all" | sort -n | tr '\n' ' ')"
-  for n in $holders; do ((n < 10)) || high="$high $n"; done
-  [[ " $holders" == *" 6 "* && -n "$high" ]] || _t_fail "$1: the gate's write end in the keeper on [$holders], not on 6 and one of 10 or more"
-}
-# Round 127g (owner, SEC-1): a keeper whose start fails, seen through: held at "own" while lsof is taken
-# (gate_held_twice), released, then its control ended at once (startup_killed, timed from the release), the
-# run saying so.
-keeper_start_fails() { # <case name> <why>
-  local helper
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  keeper_trace own
-  rm -f "$T_TMP/ran" "$T_TMP/released"
-  (
-    until_traced "at own" && lsof -nP -w >"$T_TMP/lsof-all" 2>&1
-    release own
-    echo "$SECONDS" >"$T_TMP/released"
-  ) &
-  helper=$!
-  control_start ran_cmd
-  keeper_read 20
-  wait "$helper"
-  control_end "" >"$T_TMP/out"
-  gate_held_twice "$1"
-  startup_killed "$1" "$2" "$(cat "$T_TMP/released" 2>/dev/null || echo 0)"
-  assert_contains "$(cat "$T_TMP/out")" "control1's keeper failed ($2): no result" "$1"
-  assert_contains "$(cat "$T_TMP/out")" "control1 was stopped outright at its start, before its command ran" "$1"
-}
-# A running control1, pending, with its request pipes; its keeper is the test's stand-in.
-stand_in_control() {
-  CONTROL_NAME=control1 CONTROLS=1 MINTED=0 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED=""
-  CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_ASKED="" CONTROL_GONE="" CONTROL_PID="" CONTROL_TOLD="" CONTROL_RC=""
-  UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" DEFERRED_SIG="" CONTROL_MINTED_AT=0
-  WORK="$T_TMP/work"
-  mkdir -p "$WORK"
-  control_pipes || _t_fail "no request pipes"
-}
-# Round 127g (owner, C1): a stand-in for a keeper that writes, without end, a line that is not a status, on
-# fd 8: from the start ("now"), or only once the run has closed its end of the kill pipe ("after-kill": it
-# holds that pipe's read end and waits for its end of file, so it starts on the run's request, never on a
-# timer). CONTROL_WRAP is its number; the test ends it (end_helper).
-flood_keeper() { # now | after-kill
-  stand_in_control
-  # 7 and 9 closed before perl starts, not on its exec line: bash 3.2 would keep a copy of 9 on 10 for it,
-  # and the kill pipe would never end. Its end is told as the keeper tells it (non-blocking, a read of 0).
-  # shellcheck disable=SC2016 # perl's own $
-  exec 8< <(exec 7>&- 9>&-; exec /usr/bin/perl -MFcntl -e '$| = 1; my ($when, $kill) = @ARGV;
-    if ($when eq "after-kill") {
-      sysopen(my $k, $kill, O_RDONLY | O_NONBLOCK) or die "kill pipe: $!";
-      while (1) { my $n = sysread($k, my $b, 64); last if defined $n && $n == 0; select(undef, undef, undef, 0.05) }
-    }
-    while (1) { print "CONTROL control1 sent term deadline\n" or exit 0; select(undef, undef, undef, 0.1) }' "$1" "$CONTROL_REQ/control1.kill")
-  CONTROL_WRAP=$!
-}
-# Round 128 (owner, review round 114's C1/SEC-1): a stand-in for a keeper whose control reports <seconds> after its
-# start, its token confirmed revoked (status 81), unless the run asks the KILL first (the end of the kill
-# pipe, read as flood_keeper reads it): then it writes, at once, what a keeper writes for that KILL sent and
-# the control's end by it (no result), and the time of the request (seconds since 1970) to $T_TMP/kill-at.
-late_keeper() { # <seconds>
-  stand_in_control
-  rm -f "$T_TMP/kill-at"
-  # shellcheck disable=SC2016 # perl's own $
-  exec 8< <(exec 7>&- 9>&-; exec /usr/bin/perl -MFcntl -MTime::HiRes=time -e '$| = 1; my ($after, $kill, $at) = @ARGV;
-    sysopen(my $k, $kill, O_RDONLY | O_NONBLOCK) or die "kill pipe: $!";
-    my $end = time + $after;
-    while (time < $end) {
-      my $n = sysread($k, my $b, 64);
-      if (defined $n && $n == 0) {
-        open(my $f, ">", $at) or die "$at: $!"; print $f int(time), "\n"; close($f);
-        print "CONTROL control1 asked kill\nCONTROL control1 sent kill request\nCONTROL control1 ended signal 9\nCONTROL control1 status 137\n";
-        exit 0;
-      }
-      select(undef, undef, undef, 0.05);
-    }
-    print "CONTROL control1 ended exit 81\nCONTROL control1 status 81\n"' "$1" "$CONTROL_REQ/control1.kill" "$T_TMP/kill-at")
-  CONTROL_WRAP=$!
-}
-# Round 128 (owner, review round 114's SEC-2): a stand-in for a keeper whose waitpid found its control not its own,
-# or already collected: it says lost and leaves, the control's end never seen.
-lost_keeper() {
-  stand_in_control
-  exec 8< <(exec 7>&- 9>&-; printf 'CONTROL control1 lost\n')
-  CONTROL_WRAP=$!
-}
-# Runs <wait…> (control_end or control_wait) in a subshell; the test's own copies of 7, 8 and 9 are closed
-# here, so the subshell's requests are the only ones. Waits for it at most <seconds>: once it returns it
-# writes $T_TMP/done: the time (seconds since 1970)|stops asked|result|controls pending|lines kept. Not
-# back in time: a failure, and the subshell ended (KILL, by its number).
-bounded_wait() { # <seconds> <wait…>
-  local secs="$1" w n
-  shift
-  rm -f "$T_TMP/done"
-  (
-    "$@" >"$T_TMP/out"
-    printf '%s|%s|%s|%s|%s\n' "$(date +%s)" "$CONTROL_ASKED" "$CONTROL_RC" "$CONTROL_PENDING" "$(printf '%s' "$CONTROL_LINES" | grep -c .)" >"$T_TMP/done"
-  ) &
-  w=$!
-  exec 7>&- 8<&- 9>&-
-  n=$((secs * 10))
-  while [[ ! -s "$T_TMP/done" ]] && ((n-- > 0)); do /bin/sleep 0.1; done
-  if [[ ! -s "$T_TMP/done" ]]; then
-    _t_fail "$1 still reading after ${secs}s"
-    end_helper "$w" "$1's subshell" KILL
-  fi
-  wait "$w" 2>/dev/null
-}
-
-# Round 127f (owner; proposal sections 4, 10.1): the keeper signals only its own child, and only while
-# waitpid(WNOHANG) finds it not yet ended. Handed another process's number (the test's own sleep) or
-# that of a child of the wrapper's that bash had already collected, it says lost, keeps the gate shut
-# (the control's command never runs) and signals nothing. A control that ended before the check
-# (killed from outside while the keeper is held there) is collected by that check, its end said, and
-# nothing is signalled. A control it finds its own (the whole line) is told to stop through it. The
-# decoy is never signalled or suspended. (The wrapper's text is changed in a copy of control_start.)
-# shellcheck disable=SC2016 # the wrapper's own text, single-quoted on purpose: it expands it
-test_the_keeper_signals_only_its_own_uncollected_child() {
-  local orig src decoy name c st helper
-  short_copy
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  go_cmd() { while [[ ! -e "$T_TMP/go" ]]; do /bin/sleep 0.1; done; return 0; }
-  orig="$(declare -f control_start)"
-  /bin/sleep 60 &
-  decoy=$!
-  for name in "another process's number" "a child bash already collected"; do
-    keeper_trace
-    rm -f "$T_TMP/ran"
-    if [[ "$name" == another* ]]; then
-      src=${orig/'"$CONTROL_NAME" "$c"'/'"$CONTROL_NAME" "$decoy"'}
-    else
-      src=${orig/'c=$!'/'c=$!; ( exit 3 ) & c=$!; while kill -0 "$c" 2>/dev/null; do /bin/sleep 0.1; done'}
-    fi
-    [[ "$src" != "$orig" ]] || _t_fail "$name: the copy of control_start is unchanged"
-    eval "$src"
-    control_start ran_cmd
-    keeper_read 10
-    control_end "" >"$T_TMP/out"
-    assert_eq "$CONTROL_LINES" "CONTROL control1 lost"$'\n' "$name: the keeper's lines"
-    assert_contains "$(cat "$T_TMP/out")" "control1's keeper found it was not its own child" "$name"
-    assert_not_contains "$(cat "$CONTROL_TRACE/trace")" "kill " "$name: a signal sent"
-    /bin/sleep 0.5
-    [[ ! -e "$T_TMP/ran" ]] || _t_fail "$name: the control ran, its gate shut"
-    st="$(ps -o stat= -p "$decoy")"
-    [[ "$st" == S* || "$st" == R* ]] || _t_fail "$name: the decoy is [$st]"
-  done
-  eval "$orig"
-  name="ended before the check"
-  keeper_trace own
-  rm -f "$T_TMP/ran" "$T_TMP/was"
-  (
-    until_traced "at own" || exit 1
-    c="$(keeper_child)"
-    kill -KILL "$c"
-    if until_state "$c" Z; then echo Z >"$T_TMP/was"; fi
-    release own
-  ) &
-  helper=$!
-  control_start ran_cmd
-  keeper_read 10
-  wait "$helper"
-  control_end "" >"$T_TMP/out"
-  assert_eq "$(cat "$T_TMP/was" 2>/dev/null)" Z "$name: the control ended, not yet collected, while the keeper was held"
-  assert_eq "$CONTROL_LINES" "CONTROL control1 ended signal 9"$'\n'"CONTROL control1 status 137"$'\n' "$name: the keeper's lines"
-  assert_not_contains "$(cat "$CONTROL_TRACE/trace")" "kill " "$name: a signal sent"
-  [[ ! -e "$T_TMP/ran" ]] || _t_fail "$name: the control ran"
-  name="the whole line"
-  keeper_trace
-  rm -f "$T_TMP/go"
-  control_start go_cmd
-  c="$(keeper_child)"
-  assert_eq "$CONTROL_PID" "$c" "$name: the control's number, as its keeper's child"
-  control_stop 143
-  keeper_read 10
-  control_end "" >"$T_TMP/out"
-  assert_contains "$CONTROL_LINES" "CONTROL control1 asked term"$'\n'"CONTROL control1 sent term request"$'\n' "$name"
-  assert_contains "$(cat "$CONTROL_TRACE/trace")" "kill TERM 1" "$name: the keeper's TERM"
-  no_kill_after_collect "$name" "$c"
-  st="$(ps -o stat= -p "$decoy")"
-  [[ "$st" == S* || "$st" == R* ]] || _t_fail "$name: the decoy is [$st]"
-  kill "$decoy"
-}
-
-# Round 127f (owner; proposal 10.2; SEC-1): a process in the control's tree that isn't the control (a
-# sleep the control started) is never signalled or suspended, by the run's clean-up or by the keeper:
-# only the control is stopped outright, and the run says what it started may go on. (786474e stopped
-# the control's whole tree, and its wrapper's.)
-test_no_process_but_the_control_is_signalled_by_its_clean_up() {
-  local p st
-  cleanup_stubs
-  # shellcheck disable=SC2016 # the sleeps' own shells expand $$ and $1
-  tree_cmd() {
-    request_token '{}'
-    /bin/sh -c 'echo $$ >"$1"; exec /bin/sleep 60' _ "$T_TMP/decoy-pid" &
-    /bin/sh -c 'echo $$ >"$1"; exec /bin/sleep 600' _ "$T_TMP/stuck-pid"
-  }
-  # shellcheck disable=SC2016 # run inside the stopped run: $PPID there is the run itself
-  stopped_run_cleanup 0 "" '/bin/sh -c "/bin/sleep 1; kill -TERM \$PPID" & control_token tree_cmd; echo "NEXT TEST ACTION"'
-  assert_exit 143 "$RC" "the run's status (137: still running after 20s)"
-  assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "NOT confirmed: control1 (no result);" "the control"
-  assert_contains "$OUT" "note: control1 did not end in time and was stopped outright" "its keeper's KILL, and its end by signal 9"
-  p="$(cat "$T_TMP/decoy-pid" 2>/dev/null)"
-  st=""
-  [[ -z "$p" ]] || st="$(ps -o stat= -p "$p" 2>/dev/null)"
-  [[ -n "$st" && "$st" != T* ]] || _t_fail "the control's other process: [$st], not running unsuspended"
-  end_helper "$p" "the control's other process"
-  stuck_end "the control's stuck sleep"
-}
-
-# Round 127f (owner; proposal 10.3): the control ends at each point of a cancellation, its keeper held
-# there: after a request is seen and before its check (asked-*), between the check and the signal
-# (signal-*), and at each deadline before its check (check-*) and between (signal-*). The control is a
-# zombie, not yet collected, while the keeper is held; its own status is reported and judged; a sent
-# line comes only where a signal was sent; no signal follows the waitpid that collected it.
-test_the_control_ending_during_a_cancellation_keeps_its_own_end() {
-  local case hold ask sent unsent c
-  short_copy
-  go_cmd() { trap '' TERM; while [[ ! -e "$T_TMP/go" ]]; do /bin/sleep 0.1; done; return 0; }
-  for case in "asked-term|term||none" "signal-TERM-request|term|term request|kill" "asked-kill|kill||none" \
-    "signal-KILL-request|kill|kill request|term" "check-TERM-deadline|||none" "signal-TERM-deadline||term deadline|kill" \
-    "check-KILL-deadline||term deadline|kill" "signal-KILL-deadline||kill deadline|request"; do
-    IFS='|' read -r hold ask sent unsent <<<"$case"
-    keeper_trace "$hold"
-    rm -f "$T_TMP/go"
-    control_start go_cmd
-    c="$CONTROL_PID"
-    [[ -n "$c" && "$c" == "$(keeper_child)" ]] || _t_fail "$hold: the control's number [$c]"
-    [[ -z "$ask" ]] || control_ask "$ask"
-    until_traced "at $hold" 15 || _t_fail "$hold: the keeper never held there"
-    : >"$T_TMP/go"
-    until_state "$c" Z 10 || _t_fail "$hold: the control not a zombie while its keeper is held: [$(ps -o stat= -p "$c")]"
-    release "$hold"
-    keeper_read 20
-    control_end "" >"$T_TMP/out"
-    assert_contains "$CONTROL_LINES" "CONTROL control1 ended exit 80"$'\n'"CONTROL control1 status 80"$'\n' "$hold: the control's own end"
-    [[ -z "$sent" ]] || assert_contains "$CONTROL_LINES" "CONTROL control1 sent $sent"$'\n' "$hold: the signal sent"
-    if [[ "$unsent" == none ]]; then
-      assert_not_contains "$CONTROL_LINES" " sent " "$hold: a sent line with no signal sent"
-    else
-      assert_not_contains "$CONTROL_LINES" "sent $unsent" "$hold: a sent line with no such signal sent"
-    fi
-    no_kill_after_collect "$hold" "$c"
-    assert_eq "$CONTROL_RC" 80 "$hold: the control's own result, judged"
-    assert_not_contains "$(cat "$T_TMP/out")" "stopped outright" "$hold"
-  done
-}
-
-# Round 127 (owner): a stop that comes while the control's process id is being read (the keeper's
-# line late here: held 1s before its check, round 127f) is acted on once it has come: the control is
-# asked to stop through its keeper and settles what it holds, and the run's clean-up collects it. (A
-# stop during the result's read: the test above.) The control's gate opens just before the request,
-# so whether it was issued its token by then depends on timing: either way it is confirmed.
-test_a_stop_during_the_controls_id_read_is_acted_on() {
-  local case sig rc_want first
-  # shellcheck disable=SC2016 # expanded in the stopped run
-  local hold='CONTROL_TRACE="$T_TMP/trace"; rm -rf "$CONTROL_TRACE"; mkdir -m 700 "$CONTROL_TRACE"; mkfifo -m 600 "$CONTROL_TRACE/hold.own"; ( /bin/sleep 1; /usr/bin/perl -MFcntl -e '"'$RELEASE_PL'"' "$CONTROL_TRACE/hold.own" ) &'
-  local done_re='CLEANUP DONE: tokens confirmed revoked \(HTTP 401\): token1 token2 token3( control1-token4)?; NOT confirmed: none; nothing left undone'
-  loop_cmd() { request_token '{}'; while :; do with_timeout "$CALL_SECS" /bin/sleep 600; done; }
-  for case in TERM:143 HUP:129; do
-    IFS=: read -r sig rc_want <<<"$case"
-    cleanup_stubs
-    # shellcheck disable=SC2016 # run inside the stopped run: $PPID there is the run itself
-    stopped_run_cleanup 0 "$hold" '/bin/sh -c "/bin/sleep 0.3; date +%s >$T_TMP/stop-at; kill -'"$sig"' \$PPID" & control_token loop_cmd; echo "NEXT TEST ACTION"'
-    assert_exit "$rc_want" "$RC" "$sig: the run's status (137: still running after 20s)"
-    assert_not_contains "$OUT" "NEXT TEST ACTION" "$sig: a test action after the stop"
-    assert_contains "$(cat "$T_TMP/trace/trace")" "at own" "$sig: the keeper held before its check"
-    assert_contains "$(cat "$T_TMP/trace/trace")" "line asked term" "$sig: the request, as the keeper saw it"
-    first="$(grep -m 1 'app_gh 1 api -X DELETE installation/token' "$T_TMP/timeline" | cut -d' ' -f1)"
-    if [[ -z "$first" ]] || (($(cat "$T_TMP/stop-at") + 3 < first)); then
-      _t_fail "$sig: the clean-up's first revocation came at ${first:-never}, not within 3s of the stop at $(cat "$T_TMP/stop-at")"
-    fi
-    [[ "$(printf '%s\n' "$OUT" | tail -n 1)" =~ $done_re ]] || _t_fail "$sig: the last line: $(printf '%s\n' "$OUT" | tail -n 1)"
-  done
-}
-
-# Round 127f (owner; proposal sections 6, 10.4): the keeper's program can't start. No line comes, so
-# no result, and the control, at its gate, exits having run nothing. (Readonly values are set once per
-# test, so each changed copy has a test of its own.)
-test_a_keeper_that_cannot_start_is_no_result() {
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  short_copy -e 's#^readonly KEEP_PERL="/usr/bin/perl" #readonly KEEP_PERL="/nonexistent/perl" #'
-  assert_eq "$KEEP_PERL" /nonexistent/perl "the copy's keeper"
-  keeper_trace
-  rm -f "$T_TMP/ran"
-  control_start ran_cmd 2>/dev/null
-  keeper_read 5
-  control_end "" >"$T_TMP/out"
-  assert_eq "$CONTROL_PID|$CONTROL_LINES|$CONTROL_RC" "|"$'\n'"|" "a number, a line, a result"
-  /bin/sleep 0.5
-  [[ ! -e "$T_TMP/ran" ]] || _t_fail "the control ran"
-  assert_contains "$(cat "$T_TMP/out")" "control1 ended without reporting on its tokens"
-}
-
-# Round 127f (owner; 10.4): an error inside the keeper once the control runs (a stand-in error in a
-# copy): failed internal, then KILL to the control (its own, not yet collected) and its end said; no
-# result, and the stop is said only with both lines.
-test_an_error_inside_the_keeper_is_no_result() {
-  # shellcheck disable=SC2016 # the stuck sleep's own shell expands $$ and $1
-  sleep_cmd() { /bin/sh -c 'echo $$ >"$1"; exec /bin/sleep 60' _ "$T_TMP/stuck-pid"; }
-  # shellcheck disable=SC2016 # sed's own program: \$g is perl's $g, the last $ sed's end of line
-  short_copy -e 's/^  if (\$g) { close(\$g) } else { POSIX::close(6) }$/&; die "stand-in";/'
-  # shellcheck disable=SC2016 # perl's own $
-  assert_contains "$CONTROL_KEEPER" 'POSIX::close(6) }; die "stand-in";' "the copy's keeper"
-  keeper_trace
-  rm -f "$T_TMP/stuck-pid"
-  control_start sleep_cmd
-  keeper_read 15
-  control_end "" >"$T_TMP/out"
-  assert_eq "$CONTROL_LINES" "$(printf 'CONTROL control1 %s\n' 'failed internal' 'sent kill error' 'ended signal 9' 'status 137')"$'\n' "the keeper's lines"
-  assert_eq "$CONTROL_RC" "" "a result"
-  assert_contains "$(cat "$T_TMP/out")" "control1's keeper failed (internal): no result"
-  OUT="$(cat "$T_TMP/out")"
-  stuck_end "an error inside the keeper"
-}
-
-# Round 127f (owner; 10.4): HUP, INT and TERM to the keeper (a stop to the whole group) are ignored.
-# Killed from outside after the gate, nothing reports the control's end, which may still be running
-# (and is: nothing signalled it); no result; and the run's two closes still return at once with no
-# keeper to read them.
-# shellcheck disable=SC2016 # the stuck sleep's own shell expands $$ and $1
-test_the_keeper_ignores_a_stop_and_its_loss_is_no_result() {
-  local name c k t0 t1
-  sleep_cmd() { /bin/sh -c 'echo $$ >"$1"; exec /bin/sleep 60' _ "$T_TMP/stuck-pid"; }
-  go_cmd() { while [[ ! -e "$T_TMP/go" ]]; do /bin/sleep 0.1; done; return 0; }
-  short_copy
-  name="HUP, INT and TERM to it"
-  keeper_trace
-  rm -f "$T_TMP/go"
-  control_start go_cmd
-  k="$CONTROL_WRAP"
-  kill -HUP "$k"
-  kill -INT "$k"
-  kill -TERM "$k"
-  /bin/sleep 0.5
-  kill -0 "$k" 2>/dev/null || _t_fail "$name: the keeper ended"
-  : >"$T_TMP/go"
-  keeper_read 10
-  control_end "" >"$T_TMP/out"
-  assert_eq "$CONTROL_LINES|$CONTROL_RC" "CONTROL control1 ended exit 80"$'\n'"CONTROL control1 status 80"$'\n'"|80" "$name: the control's own end, its result"
-  name="killed from outside after the gate"
-  keeper_trace
-  rm -f "$T_TMP/stuck-pid"
-  control_start sleep_cmd
-  c="$CONTROL_PID"
-  kill -KILL "$CONTROL_WRAP"
-  keeper_read 5
-  t0="$(/usr/bin/perl -MTime::HiRes=time -e 'printf "%.3f", time')"
-  control_ask term
-  control_ask kill
-  t1="$(/usr/bin/perl -MTime::HiRes=time -e 'printf "%.3f", time')"
-  awk -v a="$t0" -v b="$t1" 'BEGIN { exit !(b - a < 1) }' || _t_fail "$name: the two closes took $t0 to $t1"
-  control_end "" >"$T_TMP/out"
-  assert_contains "$(cat "$T_TMP/out")" "control1's keeper did not report its end: control1 may still be running" "$name"
-  assert_contains "$(cat "$T_TMP/out")" "a stop (term) was asked of control1; its keeper did not confirm receiving it" "$name"
-  assert_contains "$(cat "$T_TMP/out")" "a stop (kill) was asked of control1; its keeper did not confirm receiving it" "$name"
-  assert_not_contains "$(cat "$T_TMP/out")" "stopped outright" "$name"
-  assert_eq "$CONTROL_RC" "" "$name: a result"
-  kill -0 "$c" 2>/dev/null || _t_fail "$name: the control is gone (nothing should have signalled it)"
-  end_helper "$c" "$name: the control" KILL
-  OUT="$(cat "$T_TMP/out")"
-  end_helper "$(cat "$T_TMP/stuck-pid" 2>/dev/null)" "$name: the control's sleep"
-}
-
-# Round 127f (owner; proposal section 5, 10.5d): the keeper opens each request pipe by name and checks
-# it is the very pipe the run opened (named pipe, same device and inode as the end it inherited, its
-# own user's, mode 600, never through a link). Each change made while it is held before opening them is
-# refused: another pipe in its place, a regular file, nothing, a link to the pipe itself, its mode
-# widened, and another pipe in place of the kill pipe. Then: failed request-pipe, and (round 127g, SEC-1)
-# its control ended at once by KILL before its gate is shut (startup_killed): its command never run, no
-# result.
-test_the_keeper_refuses_a_request_pipe_not_the_runs_own() {
-  local case name which act p helper start
-  short_copy
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  for case in "another pipe in its place|term|rm -f \$p; mkfifo -m 600 \$p" \
-    "a regular file|term|rm -f \$p; : >\$p; chmod 600 \$p" \
-    "nothing|term|rm -f \$p" \
-    "a link to the pipe itself|term|mv \$p \$p.real; ln -s \$p.real \$p" \
-    "its mode widened|term|chmod 644 \$p" \
-    "another pipe in place of the kill pipe|kill|rm -f \$p; mkfifo -m 600 \$p"; do
-    IFS='|' read -r name which act <<<"$case"
-    keeper_trace own
-    rm -f "$T_TMP/ran"
-    p="$CONTROL_REQ/control1.$which"
-    (
-      until_traced "at own" && eval "$act"
-      release own
-    ) &
-    helper=$!
-    start=$SECONDS
-    control_start ran_cmd
-    keeper_read 10
-    # Round 127f (owner): the control's end comes at once, well before any deadline (TERM at 3s, which
-    # the control at its gate defers; KILL at 12s).
-    ((SECONDS - start <= 2)) || _t_fail "$name: the control's end came $((SECONDS - start))s after its start"
-    wait "$helper"
-    control_end "" >"$T_TMP/out"
-    startup_killed "$name" request-pipe "$start"
-    assert_contains "$(cat "$T_TMP/out")" "control1's keeper failed (request-pipe): no result" "$name"
-  done
-}
-
-# Round 127f (owner): the keeper holds nothing it inherited but 0, 1, 2 and its three channels (6, the
-# gate's write end; 7 and 9, the request pipes): not bash's own descriptor for the gate's process
-# substitution (63), nor a writer the run holds at a high number (250, a pipe; 70000, a file). Seen with
-# lsof while it is held before its checks: no descriptor of its numbered 10 or more, the gate's write end
-# held by the keeper alone (on 6), and the run's pipe on 250 not held by it. It closes them before it
-# opens anything (its trace). Then the control runs as usual.
-test_the_keeper_holds_no_inherited_descriptor_but_its_channels() {
-  local k c n fds a hb holders me helper
-  short_copy
-  # shellcheck disable=SC2016 # perl's own $
-  [[ "${CONTROL_KEEPER%%open(\$tr*}" == *'POSIX::close($f)'* ]] || _t_fail "the keeper opens its trace before it closes what it inherited"
-  go_cmd() { while [[ ! -e "$T_TMP/go" ]]; do /bin/sleep 0.1; done; return 0; }
-  keeper_trace own
-  rm -f "$T_TMP/go"
-  exec 250> >(/bin/cat >/dev/null) 70000>"$T_TMP/high-writer"
-  # shellcheck disable=SC2016 # the shell's own $PPID: this test's process
-  me="$(/bin/sh -c 'echo $PPID')"
-  (
-    until_traced "at own" || exit 1
-    lsof -nP -a -p "$(sed -n 's/^keeper \([0-9]*\) child [0-9]*$/\1/p' "$CONTROL_TRACE/trace")" >"$T_TMP/keeper-fds" 2>&1
-    lsof -nP -w >"$T_TMP/lsof-all" 2>&1
-    release own
-  ) &
-  helper=$!
-  control_start go_cmd
-  wait "$helper"
-  exec 250>&- 70000>&-
-  k="$(sed -n 's/^keeper \([0-9]*\) child [0-9]*$/\1/p' "$CONTROL_TRACE/trace")"
-  c="$(keeper_child)"
-  # lsof shows a descriptor numbered 10000 or more cut short, as *000 (70000 here): counted as high.
-  fds="$(awk 'NR > 1 && $4 ~ /^[0-9*]/ { f = $4; sub(/[a-z]+$/, "", f); if (f ~ /^\*/) f = "10000+"; print f }' "$T_TMP/keeper-fds" | sort -n | tr '\n' ' ')"
-  [[ -n "$fds" ]] || _t_fail "no lsof view of the keeper: $(cat "$T_TMP/keeper-fds")"
-  for n in $fds; do
-    if [[ "$n" == 10000+ ]] || ((n >= 10)); then _t_fail "the keeper holds descriptor $n: [$fds]"; fi
-  done
-  a="$(awk -v c="$c" '$2 == c && $4 ~ /^0/ && $5 == "PIPE" { print $NF }' "$T_TMP/lsof-all" | sed 's/^->//')"
-  [[ "$a" == 0x* ]] || _t_fail "the control's fd 0 is not a pipe in lsof's view"
-  holders="$(awk -v a="$a" '$5 == "PIPE" && $6 == a { f = $4; sub(/[a-z]+$/, "", f); print $2 ":" f }' "$T_TMP/lsof-all" | sort -u | tr '\n' ' ')"
-  assert_eq "$holders" "$k:6 " "the gate's write end, its holders (pid:fd)"
-  hb="$(awk -v m="$me" '$2 == m && $4 ~ /^250/ && $5 == "PIPE" { print $6 }' "$T_TMP/lsof-all")"
-  [[ "$hb" == 0x* ]] || _t_fail "the run's descriptor 250 is not a pipe in lsof's view"
-  holders="$(awk -v a="$hb" '$5 == "PIPE" && $6 == a { print $2 }' "$T_TMP/lsof-all" | sort -u | tr '\n' ' ')"
-  [[ " $holders " != *" $k "* ]] || _t_fail "the keeper holds the run's pipe on 250: [$holders]"
-  awk -v a="$a" -v b="$hb" -v k="$k" -v c="$c" '$2 == k || $2 == c || ($5 == "PIPE" && ($6 == a || $6 == b))' "$T_TMP/lsof-all" >"$T_TMP/holders.lsof"
-  : >"$T_TMP/go"
-  keeper_read 10
-  control_end "" >"$T_TMP/out"
-  assert_eq "$CONTROL_RC" 80 "the control's own result, as usual"
-}
-
-# Round 127f (owner): a keeper without a complete list of its descriptors (/dev/fd; a stand-in folder in a
-# copy here: none, or an entry not a descriptor's number) opens nothing, never opens the gate and says
-# so: failed descriptors, no result. The control runs nothing; with what it inherited not closed, the
-# gate's end of file may not come, so it is left to the keeper's deadlines (KILL at 12s here).
-test_a_keeper_without_a_complete_descriptor_list_keeps_the_gate_shut() {
-  local case name spec e
-  short_copy -e "s#opendir(my \$d, \"/dev/fd\")#opendir(my \$d, \"$T_TMP/fd-list\")#"
-  assert_contains "$CONTROL_KEEPER" "opendir(my \$d, \"$T_TMP/fd-list\")" "the copy's keeper"
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  for case in "no list|none" "an entry not a descriptor's number|0 1 2 6 7 9 x"; do
-    IFS='|' read -r name spec <<<"$case"
-    rm -rf "$T_TMP/fd-list"
-    if [[ "$spec" != none ]]; then
-      mkdir "$T_TMP/fd-list"
-      for e in $spec; do : >"$T_TMP/fd-list/$e"; done
-    fi
-    # Round 127g (owner, SEC-1): bash's own gate descriptor left open, the control is ended at once by KILL.
-    keeper_start_fails "$name" descriptors
-  done
-}
-
-# Round 127f (owner): a close that fails (in a copy, every close is of -1, which fails and closes
-# nothing) is failed descriptors: the gate never opened, no result.
-test_a_keeper_whose_close_fails_keeps_the_gate_shut() {
-  # shellcheck disable=SC2016 # sed's own program: \$f is perl's $f
-  short_copy -e 's/defined POSIX::close(\$f)/defined POSIX::close(-1)/'
-  # shellcheck disable=SC2016 # perl's own $
-  assert_contains "$CONTROL_KEEPER" 'defined POSIX::close(-1)' "the copy's keeper"
-  keeper_start_fails "a close that fails" descriptors
-}
-
-# Round 127f (owner): a descriptor still listed once closed (in a copy, the closing is switched off and
-# reports success: the list read again finds them) is failed descriptors: the gate never opened.
-test_a_keeper_with_a_descriptor_left_open_keeps_the_gate_shut() {
-  # shellcheck disable=SC2016 # sed's own program: \$f is perl's $f
-  short_copy -e 's/defined POSIX::close(\$f)/1/'
-  # shellcheck disable=SC2016 # perl's own $
-  assert_not_contains "$CONTROL_KEEPER" 'POSIX::close($f)' "the copy's closing switched off"
-  keeper_start_fails "a descriptor left open" descriptors
-}
-
-# Round 127f (owner): the keeper checks its three channels are the run's: 6 the gate's write end (an
-# unnamed pipe, write-only), 7 and 9 the run's own ends of its request pipes (as before). Each changed
-# in a copy of control_start (6 /dev/null, 7 closed, 9 /dev/null): it says which, never opens the gate,
-# and (round 127g, SEC-1) ends its control at once by KILL (startup_killed). The copy's control waits
-# before its own checks (control_waits_sed), so with 6 not the gate it can't end first by itself.
-test_the_keeper_checks_its_three_channels() {
-  local orig src case name redir want start
-  short_copy -e "$(control_waits_sed)"
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  orig="$(declare -f control_start)"
-  # (7>\&-: the & escaped for sed's replacement.)
-  for case in "6 not the gate|6</dev/null|gate" "7 closed|7>\\&-|request-pipe" "9 not the kill pipe|9</dev/null|request-pipe"; do
-    IFS='|' read -r name redir want <<<"$case"
-    # sed, not ${orig/…/…}: bash 3.2 ends that pattern at its first /, quoted or not.
-    src="$(printf '%s\n' "$orig" | sed "s#exec /usr/bin/env -i#exec $redir /usr/bin/env -i#")"
-    [[ "$src" == *"exec ${redir/\\/} /usr/bin/env -i"* ]] || _t_fail "$name: the copy of control_start: $(printf '%s\n' "$src" | grep 'env -i')"
-    eval "$src"
-    keeper_trace
-    rm -f "$T_TMP/ran" "$T_TMP/fail-now"
-    start=$SECONDS
-    control_start ran_cmd
-    keeper_read 10
-    ((SECONDS - start <= 2)) || _t_fail "$name: the control's end came $((SECONDS - start))s after its start"
-    control_end "" >"$T_TMP/out"
-    startup_killed "$name" "$want" "$start"
-  done
-  eval "$orig"
-}
-
-# Round 127f (owner): before it reads its gate, the control closes every descriptor it inherited but 0, 1
-# and 2 (close_inherited, shared with curl's path) and checks those three: 0 the gate (an unnamed pipe,
-# read-only), 1 and 2 /dev/null (write-only). Here the run holds a pipe on 250 and a file on 70000, and
-# control_start's output is redirected (bash keeps a copy of the run's stdout at 10 or above for the
-# call): seen with lsof once the control's command runs, it holds 0, 1 and 2 only. The run keeps its own
-# (the closing is the control's), and the keeper and the result are as usual.
-test_the_control_holds_only_its_gate_and_dev_null() {
-  local c n fds
-  short_copy
-  # shellcheck disable=SC2016 # the function's own text
-  assert_contains "$(declare -f control_start)" "defer_signals"$'\n''      close_inherited || exit "$CONTROL_NOSTART"'$'\n''      control_channels || exit "$CONTROL_NOSTART"'$'\n''      IFS= read -r line || exit "$CONTROL_NOSTART"' "the control's first steps"
-  go_cmd() { : >"$T_TMP/in-cmd"; while [[ ! -e "$T_TMP/go" ]]; do /bin/sleep 0.1; done; return 0; }
-  keeper_trace
-  rm -f "$T_TMP/go" "$T_TMP/in-cmd"
-  exec 250> >(/bin/cat >/dev/null) 70000>"$T_TMP/high-writer"
-  control_start go_cmd >"$T_TMP/redirected"
-  c="$CONTROL_PID"
-  n=0
-  while [[ ! -e "$T_TMP/in-cmd" ]] && ((n++ < 50)); do /bin/sleep 0.1; done
-  [[ -e "$T_TMP/in-cmd" ]] || _t_fail "the control's command never ran"
-  lsof -nP -a -p "$c" >"$T_TMP/control-fds" 2>&1
-  fds="$(awk 'NR > 1 && $4 ~ /^[0-9*]/ { f = $4; sub(/[a-z]+$/, "", f); if (f ~ /^\*/) f = "10000+"; print f }' "$T_TMP/control-fds" | sort -n | tr '\n' ' ')"
-  assert_eq "$fds" "0 1 2 " "the control's descriptors"
-  # Its gate read, the control's 0 is /dev/null too (exec </dev/null): its gate is checked before (the test
-  # below, with a copy whose 0 is not the gate).
-  assert_eq "$(awk 'NR > 1 && $4 ~ /^[012][a-z]*$/ { print $NF }' "$T_TMP/control-fds" | tr '\n' ' ')" "/dev/null /dev/null /dev/null " "the control's fds 0, 1 and 2"
-  { : >&250; } 2>/dev/null || _t_fail "the run lost its descriptor 250"
-  { : >&70000; } 2>/dev/null || _t_fail "the run lost its descriptor 70000"
-  [[ -e /dev/fd/8 ]] || _t_fail "the run lost its read end of the keeper's lines (8)"
-  : >"$T_TMP/go"
-  keeper_read 10
-  control_end "" >"$T_TMP/out"
-  exec 250>&- 70000>&-
-  assert_eq "$CONTROL_RC" 80 "the control's own result, as usual"
-}
-
-# Round 127f (owner): a control that can't take a complete list of its descriptors (FD_LIST, a stand-in
-# folder in a copy: none, empty, an entry not a descriptor's number, or one without 0, 1 and 2) exits CONTROL_NOSTART (round 127g)
-# before it reads its gate: its command never runs, no result, and nothing of it or its keeper is left.
-test_a_control_without_a_complete_descriptor_list_runs_nothing() {
-  local case name spec e k c
-  short_copy -e "s#^readonly FD_LIST=\"/dev/fd\" #readonly FD_LIST=\"$T_TMP/fd-list\" #"
-  assert_eq "$FD_LIST" "$T_TMP/fd-list" "the copy's descriptor list"
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  for case in "no list|none" "an empty list|" "an entry not a number|0 1 2 x" "no 0, 1 and 2|5"; do
-    IFS='|' read -r name spec <<<"$case"
-    rm -rf "$T_TMP/fd-list"
-    if [[ "$spec" != none ]]; then
-      mkdir "$T_TMP/fd-list"
-      for e in $spec; do : >"$T_TMP/fd-list/$e"; done
-    fi
-    keeper_trace
-    rm -f "$T_TMP/ran"
-    control_start ran_cmd
-    k="$CONTROL_WRAP"
-    keeper_read 10
-    c="$(keeper_child)"
-    control_end "" >"$T_TMP/out"
-    assert_contains "$CONTROL_LINES" "CONTROL control1 ended exit ${CONTROL_NOSTART:-unset}"$'\n' "$name: the control's end"
-    /bin/sleep 0.3
-    [[ ! -e "$T_TMP/ran" ]] || _t_fail "$name: the control ran"
-    assert_eq "$CONTROL_RC" "" "$name: a result"
-    gone_within "$c" "$name: the control"
-    gone_within "$k" "$name: its keeper"
-  done
-}
-
-# Round 127f (owner): a descriptor still open once the control has closed them (in a copy, the closing is
-# switched off; the run holds 250, which the control inherits) makes it exit CONTROL_NOSTART before its gate: nothing
-# runs, no result, nothing left.
-test_a_control_with_a_descriptor_left_open_runs_nothing() {
-  local k c
-  # shellcheck disable=SC2016 # the script's own text
-  short_copy -e 's/eval "exec \$fd>&-"/:/'
-  # shellcheck disable=SC2016 # the script's own text
-  assert_not_contains "$(declare -f close_inherited)" 'exec $fd>&-' "the copy's closing switched off"
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  keeper_trace
-  rm -f "$T_TMP/ran"
-  exec 250>"$T_TMP/held"
-  control_start ran_cmd
-  k="$CONTROL_WRAP"
-  keeper_read 10
-  c="$(keeper_child)"
-  control_end "" >"$T_TMP/out"
-  exec 250>&-
-  assert_contains "$CONTROL_LINES" "CONTROL control1 ended exit ${CONTROL_NOSTART:-unset}"$'\n' "the control's end"
-  /bin/sleep 0.3
-  [[ ! -e "$T_TMP/ran" ]] || _t_fail "the control ran"
-  assert_eq "$CONTROL_RC" "" "a result"
-  gone_within "$c" "the control"
-  gone_within "$k" "its keeper"
-}
-
-# Round 127f (owner): a control whose own channels are not as control_start sets them (in a copy: 0
-# /dev/null, not its gate; 1 or 2 left as the run's) exits CONTROL_NOSTART before its gate: nothing runs, no result,
-# nothing left.
-test_a_control_whose_channels_are_not_its_own_runs_nothing() {
-  local orig src case name new k c
-  short_copy
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  orig="$(declare -f control_start)"
-  # (\&: escaped for sed's replacement.)
-  for case in "0 not its gate|exec </dev/null >/dev/null 2>\&1 3>\&-" "1 not /dev/null|exec 2>/dev/null 3>\&-" \
-    "2 not /dev/null|exec >/dev/null 3>\&-"; do
-    IFS='|' read -r name new <<<"$case"
-    src="$(printf '%s\n' "$orig" | sed "s#exec >/dev/null 2>&1 3>&-#$new#")"
-    [[ "$src" == *"${new//\\/}"* ]] || _t_fail "$name: the copy of control_start"
-    eval "$src"
-    keeper_trace
-    rm -f "$T_TMP/ran"
-    control_start ran_cmd >"$T_TMP/run-out" 2>"$T_TMP/run-err"
-    k="$CONTROL_WRAP"
-    keeper_read 10
-    c="$(keeper_child)"
-    control_end "" >"$T_TMP/out"
-    assert_contains "$CONTROL_LINES" "CONTROL control1 ended exit ${CONTROL_NOSTART:-unset}"$'\n' "$name: the control's end"
-    /bin/sleep 0.3
-    [[ ! -e "$T_TMP/ran" ]] || _t_fail "$name: the control ran"
-    assert_eq "$CONTROL_RC" "" "$name: a result"
-    gone_within "$c" "$name: the control"
-    gone_within "$k" "$name: its keeper"
-  done
-  eval "$orig"
-}
-
-# Round 127f (owner; 10.5e): what the run finds at a request pipe's path before it opens it, if not a
-# named pipe, or a symbolic link (even to one), is refused: no control starts, nothing is opened on fd
-# 7 or 9, and a link's target is untouched. (mkfifo is replaced in a copy by a stand-in that makes
-# that thing instead.)
-test_the_run_refuses_a_request_pipe_path_that_is_not_a_pipe() {
-  local case name make
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  mkdir -p "$T_TMP/bin"
-  # shellcheck disable=SC2016 # the stand-in's own lines expand $1 and $T_TMP
-  for case in 'a symbolic link to a file|ln -s "$T_TMP/target" "$1"' \
-    'a symbolic link to a named pipe|[[ -p "$T_TMP/target-fifo" ]] || /usr/bin/mkfifo -m 600 "$T_TMP/target-fifo"; ln -s "$T_TMP/target-fifo" "$1"' \
-    'a regular file|: >"$1"; chmod 600 "$1"' \
-    'nothing made|exit 0'; do
-    IFS='|' read -r name make <<<"$case"
-    printf '%s\n' '#!/bin/bash' "$make" >"$T_TMP/bin/mkfifo-stand-in"
-    chmod 700 "$T_TMP/bin/mkfifo-stand-in"
-    short_copy -e "s#/usr/bin/mkfifo -m 600#$T_TMP/bin/mkfifo-stand-in#"
-    export T_TMP
-    CONTROL_REQ="$(mktemp -d "$T_TMP/req.XXXXXX")"
-    CONTROL_NAME=control1 CONTROLS=1 MINTED=0 CONTROL_PENDING=" control1"
-    printf 'untouched' >"$T_TMP/target"
-    rm -f "$T_TMP/ran"
-    control_start ran_cmd >"$T_TMP/out"
-    assert_contains "$(cat "$T_TMP/out")" "note: no request pipe could be made for control1: it was not run" "$name"
-    assert_eq "$CONTROL_WRAP" "" "$name: a keeper started"
-    { : >&7; } 2>/dev/null && _t_fail "$name: fd 7 open"
-    { : >&9; } 2>/dev/null && _t_fail "$name: fd 9 open"
-    control_end "" >/dev/null
-    /bin/sleep 0.3
-    [[ ! -e "$T_TMP/ran" ]] || _t_fail "$name: the control ran"
-    assert_eq "$(cat "$T_TMP/target")" untouched "$name: the link's target"
-  done
-}
-
-# Round 127f (owner; 10.5a-c): a request is the run closing its end, which returns at once (well under
-# a second) whatever the pipe holds: here filled to capacity by another writer that keeps it open,
-# while the keeper is held before it opens its own ends. That writer delays the request (no asked line
-# while it holds it, and the run says the request is not confirmed), never makes one; its bytes are
-# counted and ignored, and once it closes the request goes through.
-test_a_request_is_a_close_that_never_waits() {
-  local filler t0 t1 n
-  # This test's own copy only (round 127f, owner): a 30s control budget, so its TERM deadline (21s) comes
-  # after the other writer's 9s hold; the short budget's (3s) came first and ended the control.
-  short_copy -e 's/^readonly CONTROL_SECS=12 /readonly CONTROL_SECS=30 /'
-  assert_eq "$CONTROL_SECS" 30 "the copy's control budget"
-  go_cmd() { while [[ ! -e "$T_TMP/go" ]]; do /bin/sleep 0.1; done; return 0; }
-  keeper_trace own
-  # shellcheck disable=SC2016 # perl's own $
-  (
-    until_traced "at own" || exit 1
-    exec /usr/bin/perl -e 'use Fcntl; sysopen(my $w, $ARGV[0], O_WRONLY | O_NONBLOCK) or die "open: $!";
-      my $n = 0; while (1) { my $k = syswrite($w, "x" x 512); last unless defined $k && $k > 0; $n += $k }
-      open(my $f, ">", "$ARGV[1].part") or die; print $f "$n\n"; close $f; rename("$ARGV[1].part", $ARGV[1]); sleep $ARGV[2]' \
-      "$CONTROL_REQ/control1.term" "$T_TMP/filled" 9
-  ) &
-  filler=$!
-  control_start go_cmd
-  n=0
-  while [[ ! -s "$T_TMP/filled" ]] && ((n++ < 50)); do /bin/sleep 0.1; done
-  n="$(cat "$T_TMP/filled" 2>/dev/null)"
-  ((${n:-0} >= 4096)) || _t_fail "the pipe was not filled: [$n] bytes"
-  t0="$(/usr/bin/perl -MTime::HiRes=time -e 'printf "%.3f", time')"
-  control_ask term
-  t1="$(/usr/bin/perl -MTime::HiRes=time -e 'printf "%.3f", time')"
-  awk -v a="$t0" -v b="$t1" 'BEGIN { exit !(b - a < 1) }' || _t_fail "the close of a full pipe took $t0 to $t1"
-  release own
-  keeper_read 1
-  assert_not_contains "$CONTROL_LINES" "asked term" "a request while another writer holds the pipe"
-  assert_contains "$(control_notes control1)" "a stop (term) was asked of control1; its keeper did not confirm receiving it" "meanwhile"
-  wait "$filler"
-  keeper_read 10
-  assert_contains "$CONTROL_LINES" "CONTROL control1 asked term"$'\n'"CONTROL control1 sent term request"$'\n' "once the other writer has closed"
-  assert_contains "$CONTROL_LINES" "CONTROL control1 stray term $n"$'\n' "the bytes, counted"
-  control_end "" >"$T_TMP/out"
-  assert_contains "$(cat "$T_TMP/out")" "unexpected data on control1's term request pipe ($n bytes), ignored"
-}
-
-# Round 127f (owner): bytes written into a request pipe without end can't hold back the keeper's
-# deadlines: each round of its loop reads at most 512 bytes of each pipe, and checks the deadlines
-# first. Here another writer floods the term pipe from the gate on, and the control ignores TERM:
-# its TERM is still sent by the 3s of the short budget and its KILL by the 12s (each within 2s), its
-# end said and the bytes counted.
-test_a_flood_of_bytes_never_holds_back_the_keepers_deadlines() {
-  local start flood cap t_term="" t_kill="" ended
-  ended="CONTROL control1 stray term [1-9][0-9]*"$'\n'"CONTROL control1 ended signal 9"$'\n'
-  short_copy
-  # shellcheck disable=SC2016 # the stuck sleep's own shell expands $$ and $1
-  stubborn_cmd() { trap '' TERM; /bin/sh -c 'echo $$ >"$1"; exec /bin/sleep 60' _ "$T_TMP/stuck-pid"; }
-  keeper_trace
-  rm -f "$T_TMP/stuck-pid"
-  start=$SECONDS
-  control_start stubborn_cmd
-  # shellcheck disable=SC2016 # perl's own $
-  /usr/bin/perl -e '$SIG{PIPE} = "IGNORE"; open(my $w, ">", $ARGV[0]) or die; my $e = time + $ARGV[1];
-    while (time < $e) { last unless defined syswrite($w, "x" x 4096) }' "$CONTROL_REQ/control1.term" 18 3>&- 7>&- 8<&- 9>&- &
-  flood=$!
-  cap=$((SECONDS + 25))
-  while control_read "$cap" 1; do
-    [[ -n "$t_term" || "$CONTROL_LINES" != *"sent term deadline"* ]] || t_term=$((SECONDS - start))
-    [[ -n "$t_kill" || "$CONTROL_LINES" != *"sent kill deadline"* ]] || t_kill=$((SECONDS - start))
-  done
-  [[ -n "$t_term" || "$CONTROL_LINES" != *"sent term deadline"* ]] || t_term=$((SECONDS - start))
-  [[ -n "$t_kill" || "$CONTROL_LINES" != *"sent kill deadline"* ]] || t_kill=$((SECONDS - start))
-  end_helper "$flood" "the flooding writer"
-  ((${t_term:-99} <= 5)) || _t_fail "TERM at ${t_term:-never}s, not by 5s"
-  ((${t_kill:-99} <= 14)) || _t_fail "KILL at ${t_kill:-never}s, not by 14s"
-  [[ "$CONTROL_LINES" =~ $ended ]] || _t_fail "the bytes counted, then its end: $CONTROL_LINES"
-  control_end "" >"$T_TMP/out"
-  OUT="$(cat "$T_TMP/out")"
-  # Its control ignores TERM (trap '' TERM), and so does the sleep it started: an ignored signal stays
-  # ignored through exec. KILL ends it (round 127f, owner).
-  stuck_end "its stuck sleep" KILL
-}
-
-# Round 127f (owner; proposal section 7): what the run says comes from its keeper's lines alone. A
-# signal sent is said apart from the control's end: "told to stop" is a TERM sent; "stopped outright"
-# needs both the KILL sent and the end by signal 9; with no end line it may still be running; a request
-# its keeper didn't confirm is said; the bytes are counted only.
-test_what_the_run_says_comes_only_from_its_keepers_lines() {
-  local case name lines asked pid want unwanted out n
-  load
-  end_stand_in_run
-  WORK="$T_TMP/work"
-  n="${CONTROL_NOSTART:-unset}"
-  # Round 127g (owner): a start that failed is said as such: stopped at its start before its command (KILL
-  # sent and its end by it), or its end not reported (possibly still running), or its own checks failed.
-  for case in "stopped at its start|failed descriptors;sent kill startup;ended signal 9;status 137|||control1 was stopped outright at its start, before its command ran|may still be running" \
-    "stopped at its start, not what it started|failed gate;sent kill startup;ended signal 9;status 137|||@|what control1 started is not stopped here" \
-    "a start's KILL, no end|failed gate;sent kill startup;unended||1|control1 was sent KILL at its start and did not report an end: it may still be running|stopped outright" \
-    "a start's KILL failed|failed descriptors;failed signal;unended||1|control1's keeper did not report its end: control1 may still be running|stopped outright" \
-    "its own start checks failed|ended exit $n;status $n||1|control1 failed its own start checks before its command ran (exit $n): no result|stopped" \ "TERM sent at its share's end|sent term deadline;ended exit 112;status 112|||it was told to stop (TERM sent)|stopped outright" \
-    "TERM sent on the run's stop|sent term request;ended exit 112;status 112|||control1 was told to stop as the run stopped (TERM sent)|stopped outright" \
-    "KILL sent, its end by signal 9|sent kill request;ended signal 9;status 137|||did not end in time and was stopped outright, before it could report|may still be running" \
-    "what it started, after a KILL|sent kill request;ended signal 9;status 137|||what control1 started is not stopped here|@" \
-    "KILL sent, no end|sent kill deadline;unended|||control1 was sent KILL and did not report an end: it may still be running|stopped outright" \
-    "KILL sent, an end of its own|sent kill request;ended exit 80;status 80|||control1 was sent KILL; its end was not by that signal (exit 80)|stopped outright" \
-    "an end by signal 9, no KILL sent|ended signal 9;status 137|||@|stopped outright" \
-    "asked, not confirmed||term|1|a stop (term) was asked of control1; its keeper did not confirm receiving it|stopped" \
-    "asked and confirmed|asked term;sent term request;ended exit 112;status 112|term|1|@|did not confirm" \
-    "received after its end|asked term;ended exit 80;status 80|term|1|a stop was received after control1 had ended|stopped" \
-    "received, not acted on|asked kill|kill|1|a stop was received by control1's keeper, not acted on|stopped" \
-    "bytes in a request pipe|stray term 7;ended exit 80;status 80|||unexpected data on control1's term request pipe (7 bytes), ignored|@" \
-    "bytes in the kill pipe|stray kill 9;ended exit 80;status 80|||unexpected data on control1's kill request pipe (9 bytes), ignored|@" \
-    "not its own child|lost||1|control1's keeper found it was not its own child|stopped" \
-    "not its own child: not an end (round 128)|lost||1|control1's keeper did not report its end: control1 may still be running|stopped" \
-    "not its own child, its number not confirmed (round 128)|lost|||control1's keeper did not report its end: control1 may still be running|stopped" \
-    "a failure|failed request-pipe;sent kill startup;ended signal 9;status 137|||control1's keeper failed (request-pipe): no result|may still be running" \
-    "no end line|||1|control1's keeper did not report its end: control1 may still be running|stopped"; do
-    IFS='|' read -r name lines asked pid want unwanted <<<"$case"
-    CONTROL_LINES=""
-    [[ -z "$lines" ]] || CONTROL_LINES="$(printf '%s' "$lines" | tr ';' '\n' | sed 's/^/CONTROL control1 /')"$'\n'
-    CONTROL_ASKED="${asked:+ $asked}"
-    CONTROL_PID="${pid:+4242}"
-    out="$(control_notes control1)"
-    [[ "$want" == @ ]] || assert_contains "$out" "$want" "$name"
-    [[ "$unwanted" == @ ]] || assert_not_contains "$out" "$unwanted" "$name"
-  done
-}
-
-# Round 127g (owner, C1): lines that keep coming never extend the clean-up's wait for its control. In each,
-# a stand-in keeper writes a line that is not a status every 0.1s, without end (flood_keeper), and the wait
-# ends by its one deadline: after the KILL request (the stand-in starts on it), from the start, and with
-# the cap already passed on entry (nothing read, the KILL asked at once). control_end's cap is the
-# clean-up's: it returns before it (a read starts only if it can end before it). Each time: the KILL asked
-# once, its keeper's confirmation missing and said, no result, the control still pending (NOT confirmed),
-# "may still be running".
-c1_wait_ends() { # <case name> <cap> <lines kept: min> [max]
-  local t asked rc pending n out
-  [[ -s "$T_TMP/done" ]] || return 0
-  IFS='|' read -r t asked rc pending n <"$T_TMP/done"
-  ((t < $2)) || _t_fail "$1: control_end returned at $t, its cap $2"
-  assert_eq "$asked" " kill" "$1: the stops asked"
-  assert_eq "$rc" "" "$1: a result"
-  assert_eq "$pending" " control1" "$1: the controls pending"
-  ((n >= $3 && n <= ${4:-999999})) || _t_fail "$1: the stand-in's lines kept: $n"
-  out="$(cat "$T_TMP/out")"
-  assert_contains "$out" "a stop (kill) was asked of control1; its keeper did not confirm receiving it" "$1"
-  assert_contains "$out" "control1 may still be running" "$1"
-  assert_contains "$out" "control1 ended without reporting on its tokens: any it holds is NOT confirmed revoked" "$1"
-}
-test_lines_after_the_kill_request_never_extend_the_clean_ups_wait() {
-  local flood cap
-  short_copy
-  flood_keeper after-kill
-  flood="$CONTROL_WRAP"
-  cap=$(($(date +%s) + 12))
-  bounded_wait 30 control_end "$cap"
-  end_helper "$flood" "the flooding stand-in"
-  c1_wait_ends "after the KILL request" "$cap" 10
-}
-test_lines_from_the_start_never_extend_the_clean_ups_wait() {
-  local flood cap
-  short_copy
-  flood_keeper now
-  flood="$CONTROL_WRAP"
-  cap=$(($(date +%s) + 12))
-  bounded_wait 30 control_end "$cap"
-  end_helper "$flood" "the flooding stand-in"
-  c1_wait_ends "from the start" "$cap" 10
-}
-test_a_clean_up_cap_already_passed_reads_nothing_and_asks_the_kill() {
-  local flood cap
-  short_copy
-  flood_keeper now
-  flood="$CONTROL_WRAP"
-  cap=$(($(date +%s) - 1))
-  bounded_wait 10 control_end "$cap"
-  end_helper "$flood" "the flooding stand-in"
-  c1_wait_ends "the cap passed" "$(($(date +%s) + 1))" 0 0
-}
-# Round 127g (owner, C1): the run's own wait for its control's status (control_wait, its cap the control's
-# time plus 10s) is not extended by lines either: here its cap 5s ahead, it returns by then (its reads
-# are a second each), nothing asked.
-test_lines_never_extend_a_controls_wait() {
-  local flood start t asked rc pending n
-  short_copy
-  flood_keeper now
-  flood="$CONTROL_WRAP"
-  CONTROL_END_S=$((SECONDS - 5))
-  start=$(date +%s)
-  bounded_wait 30 control_wait
-  end_helper "$flood" "the flooding stand-in"
-  [[ -s "$T_TMP/done" ]] || return 0
-  IFS='|' read -r t asked rc pending n <"$T_TMP/done"
-  ((t - start <= 6)) || _t_fail "control_wait returned $((t - start))s after its start, its cap 5s"
-  assert_eq "$asked" "" "the stops asked"
-  ((n >= 10)) || _t_fail "the stand-in's lines kept: $n"
-}
-
-# Round 128 (owner, review round 114's C1/SEC-1): the clean-up keeps CONTROL_KILL_WAIT of its cap for the control's
-# end after its KILL, so the KILL is asked that long before the cap. The owner accepts, for this stage 1
-# sequence, that a control which would have reported within that time loses its result: the clean-up
-# INCOMPLETE, its token NOT confirmed. Each side of that boundary, with a cap 14s ahead (the KILL asked
-# about 6s in; SECONDS and read's limit are whole seconds, so not tested closer to it): a report due 2s in
-# is a result; one due 10s in, inside the cap, is not. Two timings only: no proof of when real controls end.
-c1_end_and_summary() { # <cap> — in bounded_wait's subshell: the wait, then the clean-up's last line
-  control_end "$1"
-  cleanup_summary || true
-}
-test_a_controls_report_before_the_kill_reserve_is_its_result() {
-  local start cap t asked rc pending n out
-  short_copy
-  late_keeper 2
-  start=$(date +%s)
-  cap=$((start + 14))
-  bounded_wait 30 c1_end_and_summary "$cap"
-  end_helper "$CONTROL_WRAP" "the stand-in"
-  [[ -s "$T_TMP/done" ]] || return 0
-  IFS='|' read -r t asked rc pending n <"$T_TMP/done"
-  ((t - start <= 5)) || _t_fail "control_end returned $((t - start))s after its start, the report due 2s in"
-  assert_eq "$asked" "" "the stops asked"
-  assert_eq "$rc" "81" "the result"
-  assert_eq "${pending// /}" "" "the controls pending"
-  [[ ! -e "$T_TMP/kill-at" ]] || _t_fail "the KILL was asked: $(cat "$T_TMP/kill-at")"
-  out="$(cat "$T_TMP/out")"
-  assert_contains "$out" "CLEANUP DONE: tokens confirmed revoked (HTTP 401): control1-token1; NOT confirmed: none; nothing left undone"
-  assert_not_contains "$out" "NOT confirmed revoked"
-}
-test_a_controls_report_due_within_the_kill_reserve_is_lost_and_incomplete() {
-  local start cap t asked rc pending n out k
-  short_copy
-  late_keeper 10
-  start=$(date +%s)
-  cap=$((start + 14))
-  bounded_wait 30 c1_end_and_summary "$cap"
-  end_helper "$CONTROL_WRAP" "the stand-in"
-  [[ -s "$T_TMP/done" ]] || return 0
-  IFS='|' read -r t asked rc pending n <"$T_TMP/done"
-  ((t < cap)) || _t_fail "control_end returned at $t, its cap $cap"
-  k="$(cat "$T_TMP/kill-at" 2>/dev/null)"
-  if ! [[ "$k" =~ ^[0-9]+$ ]] || ((k - start < 4 || k - start > 7)); then
-    _t_fail "the KILL asked at [${k:-never}], start $start, cap $cap: not about 8s before the cap"
-  fi
-  assert_eq "$asked" " kill" "the stops asked"
-  assert_eq "$rc" "" "a result"
-  assert_eq "$pending" " control1" "the controls pending"
-  out="$(cat "$T_TMP/out")"
-  assert_contains "$out" "control1 did not end in time and was stopped outright, before it could report"
-  assert_contains "$out" "control1 ended without reporting on its tokens: any it holds is NOT confirmed revoked"
-  assert_contains "$out" "CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): none; NOT confirmed: control1 (no result);"
-  assert_not_contains "$out" "control1-token1"
-}
-
-# Round 128 (owner, review round 114's SEC-4): the run's own wait never starts a read that could end past its cap,
-# with lines coming all the time or none. Its reads are replaced here by one that records when it began (the
-# shell's SECONDS) and its limit, then gives a line that is not a status after 0.1s, or nothing after its
-# whole limit; each must end before the cap: begun + limit < cap. A 1s read begun in the cap's last second
-# fails it. Its cap 3s ahead.
-test_a_controls_wait_starts_no_read_that_could_end_past_its_cap() {
-  local mode keep cap s l bad
-  short_copy
-  stand_in_control
-  /bin/sleep 30 &
-  keep=$!
-  for mode in lines silent; do
-    : >"$T_TMP/reads"
-    if [[ "$mode" == lines ]]; then
-      control_line() { printf '%s %s\n' "$SECONDS" "$1" >>"$T_TMP/reads"; /bin/sleep 0.1; CL_RC=0 CL_LINE="CONTROL control1 sent term deadline"; }
-    else
-      control_line() { printf '%s %s\n' "$SECONDS" "$1" >>"$T_TMP/reads"; /bin/sleep "$1"; CL_RC=1 CL_LINE=""; }
-    fi
-    CONTROL_WRAP=$keep CONTROL_LINES="" CONTROL_GONE="" DEFERRED_SIG=""
-    CONTROL_END_S=$((SECONDS - 7))
-    cap=$((CONTROL_END_S + 10))
-    bounded_wait 15 control_wait
-    [[ -s "$T_TMP/reads" ]] || _t_fail "$mode: no read was made"
-    bad=""
-    while read -r s l; do ((s + l < cap)) || bad="$bad [begun $s, limit $l]"; done <"$T_TMP/reads"
-    assert_eq "$bad" "" "$mode: reads that could end past the cap ($cap)"
-  done
-  end_helper "$keep" "the test's sleep"
-}
-
-# Round 128 (owner, review round 114's SEC-2): a keeper that says lost has not seen its control end. Its lines,
-# whole, are no result: the control said to be possibly still running, its token NOT confirmed, the clean-up
-# INCOMPLETE.
-test_a_lost_control_may_still_be_running() {
-  local out t asked rc pending n
-  short_copy
-  lost_keeper
-  CONTROL_END_S=$((SECONDS - 7))
-  lost_wait() { control_wait; control_end ""; cleanup_summary || true; }
-  bounded_wait 20 lost_wait
-  [[ -s "$T_TMP/done" ]] || return 0
-  IFS='|' read -r t asked rc pending n <"$T_TMP/done"
-  assert_eq "$rc" "" "a result"
-  assert_eq "$pending" " control1" "the controls pending"
-  out="$(cat "$T_TMP/out")"
-  assert_contains "$out" "control1's keeper found it was not its own child, or already collected: nothing was signalled"
-  assert_contains "$out" "control1 may still be running"
-  assert_contains "$out" "control1 ended without reporting on its tokens: any it holds is NOT confirmed revoked"
-  assert_contains "$out" "CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): none; NOT confirmed: control1 (no result);"
-  assert_not_contains "$out" "stopped"
-}
-
-# Round 129 (owner, review round 115's C1/SEC-1): the keeper writes its control's end and status together, in
-# one write, and checks what it wrote. Here a real keeper and a control that ends at once (status 80), in a
-# copy whose keeper writes the whole pair, only part of it, or nothing. The copy must hold <text> (its change
-# made). Anything but the whole pair: no result, the control pending, NOT confirmed, the clean-up INCOMPLETE.
-keeper_pair() { # <text> [short_copy -e …]
-  local text="$1"
-  shift
-  ok_cmd() { return 0; }
-  short_copy "$@"
-  grep -qF -- "$text" "$T_TMP/github-throwaway-short.sh" || _t_fail "the copy's keeper has no [$text]"
-  keeper_pair_run
-}
-# Round 130 (owner, review round 116's C1/SEC-1): one control, its keeper's own errors (fd 2) kept apart from its
-# pipe, in $T_TMP/keeper-err.
-keeper_pair_run() {
-  keeper_trace
-  [[ -z "${T_CUT:-}" ]] || echo "$T_CUT" >"$CONTROL_TRACE/cut"
-  control_start ok_cmd 2>"$T_TMP/keeper-err"
-  keeper_read 10
-  control_end "" >"$T_TMP/out"
-  cleanup_summary >>"$T_TMP/out" || true
-}
-pair_no_result() { # <case name>
-  local out
-  out="$(cat "$T_TMP/out")"
-  assert_eq "$CONTROL_RC" "" "$1: a result"
-  assert_eq "$CONTROL_PENDING" " control1" "$1: the controls pending"
-  assert_contains "$out" "control1 ended without reporting on its tokens: any it holds is NOT confirmed revoked" "$1"
-  assert_contains "$out" "CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): none; NOT confirmed: control1 (no result);" "$1"
-}
-# shellcheck disable=SC2016 # the keeper's own perl text
-test_a_keepers_end_and_status_come_whole_in_one_checked_write() {
-  keeper_pair 'my $n = syswrite(STDOUT, $both);'
-  assert_eq "$CONTROL_LINES|$CONTROL_RC" "CONTROL control1 ended exit 80"$'\n'"CONTROL control1 status 80"$'\n'"|80" "the whole pair, its result"
-  assert_eq "${CONTROL_EOF:-}" 1 "the whole pair: its pipe read to its end"
-  assert_eq "$(cat "$T_TMP/keeper-err")" "" "the whole pair: the keeper's errors"
-  assert_contains "$(cat "$CONTROL_TRACE/trace")" "pair ended exit 80, status 80: 58 of 58 bytes" "the keeper's check of its write"
-}
-# Round 130 (owner, review round 116's C1/SEC-1): a write that fails is said on the keeper's own fd 2, never on its
-# pipe: nothing there; no end seen.
-# shellcheck disable=SC2016 # the keeper's own perl text
-test_a_keepers_failed_pair_write_is_no_result() {
-  keeper_pair 'my $n = undef;' -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = undef;#'
-  assert_contains "$(cat "$CONTROL_TRACE/trace")" "pair ended exit 80, status 80: failed of 58 bytes" "its write failed"
-  assert_eq "$CONTROL_LINES|${CONTROL_EOF:-}" "|1" "its write failed: nothing on the pipe, its end read"
-  assert_contains "$(cat "$T_TMP/keeper-err")" "keeper control1: its end and status not written whole (failed of 58 bytes): no result" "its write failed: said on fd 2"
-  assert_contains "$(cat "$T_TMP/out")" "control1's keeper did not report its end: control1 may still be running" "its write failed: no end seen"
-  pair_no_result "its write failed"
-}
-# Round 130 (owner, review round 116's C1/SEC-1): the pair cut at every byte, a real keeper each time, in a copy
-# whose keeper writes as many bytes of its pair as its trace folder's "cut" says. Each cut: no result (the
-# control pending, NOT confirmed, the clean-up INCOMPLETE); the lines read are what was written, the last one
-# marked cut unless the cut fell at a line's end; "may still be running" unless its end line came whole; the
-# shortfall said on the keeper's fd 2, nothing after it on the pipe. The whole pair, last, is the result.
-# shellcheck disable=SC2016 # the keeper's own perl text
-test_a_keepers_pair_cut_at_every_byte_is_no_result() {
-  local both end k part want p out
-  end="CONTROL control1 ended exit 80"$'\n'
-  both="$end""CONTROL control1 status 80"$'\n'
-  ok_cmd() { return 0; }
-  short_copy -e 's#my \$n = syswrite(STDOUT, \$both);#my $n = syswrite(STDOUT, $both, do { open(my $cf, "<", "$trace/cut") or die "cut: $!"; my $v = <$cf>; chomp $v; $v });#'
-  grep -qF -- 'syswrite(STDOUT, $both, do {' "$T_TMP/github-throwaway-short.sh" || _t_fail "the copy's keeper writes no cut"
-  for ((k = 0; k <= ${#both}; k++)); do
-    T_CUT=$k
-    keeper_pair_run
-    out="$(cat "$T_TMP/out")"
-    part="${both:0:k}"
-    want="$part" p=""
-    if [[ -n "$part" && "$part" != *$'\n' ]]; then want="$part"$'\n' p=1; fi
-    assert_eq "$CONTROL_LINES" "$want" "cut at $k: the lines read"
-    assert_eq "${CONTROL_EOF:-}" 1 "cut at $k: its pipe read to its end"
-    if ((k == ${#both})); then
-      assert_eq "$CONTROL_RC" 80 "the whole pair: its result"
-      assert_eq "$(cat "$T_TMP/keeper-err")" "" "the whole pair: the keeper's errors"
-      continue
-    fi
-    assert_eq "$CONTROL_RC|$CONTROL_PENDING|$CONTROL_PARTIAL" "| control1|$p" "cut at $k: a result, the controls pending, the last line marked cut"
-    assert_contains "$out" "CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): none; NOT confirmed: control1 (no result);" "cut at $k"
-    if ((k >= ${#end})); then
-      assert_not_contains "$out" "may still be running" "cut at $k: its end line whole"
-    else
-      assert_contains "$out" "control1's keeper did not report its end: control1 may still be running" "cut at $k: no whole end line"
-    fi
-    assert_contains "$(cat "$T_TMP/keeper-err")" "keeper control1: its end and status not written whole ($k of 58 bytes): no result" "cut at $k: said on fd 2"
-  done
-  T_CUT=""
-}
-
-# Round 129 (owner, review round 115's C2): the reserve is 8 seconds in the calculation itself, not only in
-# timings. The reads before the KILL request end CONTROL_KILL_WAIT before the cap (control_kill_from); the
-# wait after it ends CONTROL_KILL_WAIT after the request, never past the cap (control_kill_by).
-# Round 130 (owner, review round 116's C3/SEC-4): control_end itself, run with stand-ins for the clock (its
-# SECONDS, read through control_clock: a list of readings), the date (5000), its waits (control_until: the
-# deadline each is given, the pipe's end read in the one numbered <eof>, 0 none), its request and any other
-# read. Everything they are asked is recorded in order and must be exactly what the reserve gives: no other
-# wait, read, request or deadline. The clean-up's cap is <date> - 5000 + the first reading.
-test_the_kill_reserve_is_eight_seconds() {
-  local case cap req want name date clocks eof got
-  load
-  end_stand_in_run
-  assert_eq "${CONTROL_KILL_WAIT:-unset}" 8 "CONTROL_KILL_WAIT"
-  for case in "1020||1012" "990||982" "1020|1000|1008" "1020|1011|1019" "1020|1012|1020" "1020|1015|1020" "990|995|990"; do
-    IFS='|' read -r cap req want <<<"$case"
-    CONTROL_KILL_AT=""
-    if [[ -z "$req" ]]; then control_kill_from "$cap"; else control_kill_by "$req" "$cap"; fi
-    assert_eq "$CONTROL_KILL_AT" "$want" "cap $cap, request ${req:-not yet}"
-  done
-  date() { echo 5000; }
-  control_clock() {
-    CONTROL_CLOCK="${T_CLOCK%% *}" T_CLOCK="${T_CLOCK#* }"
-    echo "clock $CONTROL_CLOCK" >>"$T_TMP/end-log"
-  }
-  control_until() {
-    echo "until $1" >>"$T_TMP/end-log"
-    T_UNTILS=$((T_UNTILS + 1))
-    [[ $T_UNTILS -ne $T_EOF ]] || CONTROL_EOF=1
-  }
-  control_ask() { echo "ask $1" >>"$T_TMP/end-log"; }
-  control_read() { echo "read $*" >>"$T_TMP/end-log"; return 1; }
-  control_line() { echo "line $*" >>"$T_TMP/end-log"; CL_RC=1 CL_LINE=""; }
-  for case in "its pipe's end read in the first wait|5020|1000|1|clock 1000;until 1012" \
-    "no end by the reserve: the KILL asked at 1012|5020|1000 1012|0|clock 1000;until 1012;ask kill;clock 1012;until 1020" \
-    "the first wait back early: the KILL asked at 1004|5020|1000 1004|0|clock 1000;until 1012;ask kill;clock 1004;until 1012" \
-    "its pipe's end read after the KILL|5020|1000 1012|2|clock 1000;until 1012;ask kill;clock 1012;until 1020" \
-    "a cap 5s ahead: the reserve already begun|5005|1000 1000|0|clock 1000;until 997;ask kill;clock 1000;until 1005"; do
-    IFS='|' read -r name date clocks eof want <<<"$case"
-    rm -f "$T_TMP/end-log"
-    T_CLOCK="$clocks " T_UNTILS=0 T_EOF=$eof
-    CONTROL_NAME=control1 CONTROL_WRAP=4242 CONTROL_PID=4242 CONTROL_LINES="" CONTROL_PARTIAL="" CONTROL_EOF=""
-    CONTROL_ASKED="" CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED="" CONTROL_MINTED_AT=0
-    UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" WORK="$T_TMP/work"
-    control_end "$date" >/dev/null
-    got="$(tr '\n' ';' <"$T_TMP/end-log" 2>/dev/null)"
-    assert_eq "$got" "$want;" "$name: what control_end asked, in order"
-  done
-  unset -f date control_clock control_until control_ask control_read control_line
-}
-
-# Round 130 (owner, review round 116's C2/SEC-2): only a whole, valid end line of its own, the only one, is its end
-# seen; with anything else, a control that was started "may still be running". The third field: 1, the last
-# line cut.
-test_only_a_whole_valid_end_line_is_its_end_seen() {
-  local case name lines partial want out
-  load
-  end_stand_in_run
-  WORK="$T_TMP/work"
-  for case in "a whole end line%CONTROL control1 ended exit 80;CONTROL control1 status 80%%seen" \
-    "an end by signal 9%CONTROL control1 ended signal 9;CONTROL control1 status 137%%seen" \
-    "its end line alone, whole%CONTROL control1 ended exit 80%%seen" \
-    "its end line whole, the status after it cut%CONTROL control1 ended exit 80;CONTROL control1 stat%1%seen" \
-    "its end line with no number%CONTROL control1 ended exit%%running" \
-    "its end line cut, the last%CONTROL control1 ended exit 8%1%running" \
-    "its end line cut in its word, the last%CONTROL control1 ended ex%1%running" \
-    "an end of an unknown kind%CONTROL control1 ended stopped 80%%running" \
-    "a number with a leading zero%CONTROL control1 ended exit 080%%running" \
-    "a number too long%CONTROL control1 ended exit 1234%%running" \
-    "two end lines%CONTROL control1 ended exit 80;CONTROL control1 ended exit 81;CONTROL control1 status 81%%running" \
-    "the same end line twice%CONTROL control1 ended exit 80;CONTROL control1 ended exit 80;CONTROL control1 status 80%%running" \
-    "another control's end line%CONTROL control2 ended exit 80%%running"; do
-    IFS='%' read -r name lines partial want <<<"$case"
-    CONTROL_LINES="$(printf '%s' "$lines" | tr ';' '\n')"$'\n'
-    CONTROL_PARTIAL="$partial" CONTROL_ASKED="" CONTROL_PID=4242 CONTROL_WRAP=""
-    out="$(control_notes control1)"
-    if [[ "$want" == seen ]]; then
-      assert_not_contains "$out" "may still be running" "$name"
-    else
-      assert_contains "$out" "control1's keeper did not report its end: control1 may still be running" "$name"
-    fi
-  done
-}
-
-# Round 127g (owner, SEC-1): the KILL sent is told apart from the control's end. In a copy whose keeper's
-# kill does nothing (as a kill that failed), a start that fails (its descriptor list missing, so bash's own
-# gate descriptor keeps the gate open) gives "failed signal" and, 5s later, "unended": no result, the
-# control said to be possibly still running, NOT confirmed, never "stopped outright". What becomes of the
-# control once its keeper has gone is not claimed: the test ends it by its tracked number if it is there.
-test_a_kill_that_fails_at_a_keepers_start_is_no_end() {
-  local k c start out
-  # shellcheck disable=SC2016 # sed's own program: \$d, \$n, \$sig and \$c are perl's
-  short_copy -e "s#opendir(my \$d, \"/dev/fd\")#opendir(my \$d, \"$T_TMP/fd-list\")#" -e 's/my \$n = kill(\$sig, \$c);/my $n = 0;/'
-  # shellcheck disable=SC2016 # perl's own $n
-  assert_contains "$CONTROL_KEEPER" 'my $n = 0;' "the copy's keeper"
-  rm -rf "$T_TMP/fd-list"
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  keeper_trace
-  rm -f "$T_TMP/ran"
-  start=$SECONDS
-  control_start ran_cmd
-  k="$CONTROL_WRAP"
-  keeper_read 20
-  c="$(keeper_child)"
-  control_end "" >"$T_TMP/out"
-  out="$(cat "$T_TMP/out")"
-  assert_eq "$CONTROL_LINES" "$(printf 'CONTROL control1 %s\n' 'failed descriptors' 'failed signal' 'unended')"$'\n' "the keeper's lines"
-  ((SECONDS - start <= 8)) || _t_fail "its keeper's last line came $((SECONDS - start))s after the start"
-  assert_contains "$out" "control1's keeper failed (signal): no result"
-  assert_contains "$out" "control1 may still be running"
-  assert_contains "$out" "control1 ended without reporting on its tokens: any it holds is NOT confirmed revoked"
-  assert_not_contains "$out" "stopped outright"
-  assert_eq "$CONTROL_RC" "" "a result"
-  [[ ! -e "$T_TMP/ran" ]] || _t_fail "the control ran"
-  gone_within "$k" "its keeper"
-  if kill -0 "$c" 2>/dev/null; then end_helper "$c" "the control its keeper left" KILL; fi
-}
-
-# Round 127g (owner): a keeper stopped outright itself (KILL, by the test, while held at "own") gives the
-# run nothing: no result, the control possibly still running, NOT confirmed, no end claimed. Nothing more
-# is promised; the test ends what is left by its tracked number (the copy's control waits, so it is there).
-test_a_keeper_killed_at_its_start_gives_no_result() {
-  local k c helper out
-  short_copy -e "$(control_waits_sed)"
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  keeper_trace own
-  rm -f "$T_TMP/ran" "$T_TMP/fail-now"
-  (
-    until_traced "at own" || exit 1
-    kill -KILL "$(sed -n 's/^keeper \([0-9]*\) child [0-9]*$/\1/p' "$CONTROL_TRACE/trace")"
-  ) &
-  helper=$!
-  control_start ran_cmd
-  keeper_read 10
-  wait "$helper" || _t_fail "the keeper was never held at own"
-  k="$(sed -n 's/^keeper \([0-9]*\) child [0-9]*$/\1/p' "$CONTROL_TRACE/trace")"
-  c="$(keeper_child)"
-  control_end "" >"$T_TMP/out"
-  out="$(cat "$T_TMP/out")"
-  assert_eq "$CONTROL_RC" "" "a result"
-  assert_contains "$out" "control1 may still be running"
-  assert_contains "$out" "control1 ended without reporting on its tokens: any it holds is NOT confirmed revoked"
-  assert_not_contains "$out" "stopped outright"
-  assert_not_contains "$CONTROL_LINES" "ended" "an end said"
-  [[ ! -e "$T_TMP/ran" ]] || _t_fail "the control ran"
-  gone_within "$k" "the keeper"
-  if [[ -n "$c" ]] && kill -0 "$c" 2>/dev/null; then end_helper "$c" "the control its keeper left" KILL; fi
-}
-
-# Round 127g (owner, section 3): the codes are disjoint. A control's result is control_exit's, 64 to 127
-# (its marker 64 and bits); a start that failed before its command is CONTROL_NOSTART, below 64. Whole,
-# well-formed and NOT partial, every way a start's failure ends in its keeper's lines is no result, and none
-# says a token was issued, confirmed, unrevoked or never received; the control stays pending.
-test_a_failed_start_is_never_a_result_in_its_keepers_lines() {
-  local n lines out
-  load
-  end_stand_in_run
-  WORK="$T_TMP/work"
-  if ! [[ "${CONTROL_NOSTART:-}" =~ ^[0-9]+$ ]] || ((CONTROL_NOSTART < 1 || CONTROL_NOSTART > 63)); then
-    _t_fail "CONTROL_NOSTART [${CONTROL_NOSTART:-}] is not a status from 1 to 63"
-  fi
-  assert_contains "$(declare -f control_exit)" "s=64" "control_exit's statuses start at its marker"
-  # bash 3.2 prints a process substitution's text as written.
-  # shellcheck disable=SC2016 # the function's own text
-  assert_eq "$(declare -f control_start | grep -c 'exit "$CONTROL_NOSTART"')" 3 "the control's exits before its command"
-  assert_not_contains "$(declare -f control_start)" "exit 125" "control_start"
-  n="${CONTROL_NOSTART:-125}"
-  for lines in "ended exit $n;status $n" "failed descriptors;sent kill startup;ended signal 9;status 137" \
-    "failed gate;sent kill startup;ended signal 9;status 137" "failed request-pipe;sent kill startup;ended signal 9;status 137" \
-    "failed descriptors;sent kill startup;unended" "failed descriptors;failed signal;unended" "lost"; do
-    CONTROL_LINES="$(printf '%s' "$lines" | tr ';' '\n' | sed 's/^/CONTROL control1 /')"$'\n'
-    CONTROL_PARTIAL="" CONTROL_EOF=1 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED="" CONTROL_MINTED_AT=0
-    UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" CONTROL_RC=""
-    out="$(control_judge control1 2>&1; printf '|%s|%s|%s|%s|%s|%s|%s' "$CONTROL_RC" "$CONTROL_PENDING" "$CONTROL_CONFIRMED" "$CONTROL_UNCONFIRMED" "$UNRECEIVED" "$STOP_LINES" "$WRITES_UNKNOWN")"
-    assert_eq "$out" "|| control1|||||" "[$lines]: the result, pending, confirmed, unrevoked, never received, stops, writes"
-  done
-}
-
-# Round 127g (owner, section 3): every way a control's start can fail before its command, with its keeper's
-# whole, well-formed lines: the copy's control waits before its own checks until the test says
-# (control_waits_sed), so its keeper has found it and sent its pid line first; nothing is cut. Its end is
-# CONTROL_NOSTART: no result, no token said issued, confirmed, unrevoked or never received, no stop or
-# unknown write; pending (NOT confirmed); said as its own start checks failing; its command never ran;
-# nothing left. One copy per test (sourced once: its readonly values can't change after).
-failed_start_whole() { # <case name>
-  local k c n out
-  assert_contains "$(declare -f control_start)" "until [[ -e $T_TMP/fail-now ]]" "$1: the copy's control waits"
-  ran_cmd() { echo ran >"$T_TMP/ran"; }
-  keeper_trace
-  rm -f "$T_TMP/ran" "$T_TMP/fail-now"
-  control_start ran_cmd >"$T_TMP/run-out" 2>"$T_TMP/run-err"
-  k="$CONTROL_WRAP"
-  [[ -n "$CONTROL_PID" ]] || _t_fail "$1: no pid line from its keeper"
-  : >"$T_TMP/fail-now"
-  keeper_read 10
-  c="$(keeper_child)"
-  control_end "" >"$T_TMP/out"
-  n="${CONTROL_NOSTART:-unset}"
-  out="$(cat "$T_TMP/out")"
-  assert_eq "$CONTROL_PARTIAL" "" "$1: lines cut or partial"
-  assert_eq "$CONTROL_LINES" "$(printf 'CONTROL control1 %s\n' "ended exit $n" "status $n")"$'\n' "$1: the keeper's lines"
-  assert_eq "$CONTROL_RC" "" "$1: a result"
-  assert_eq "$CONTROL_CONFIRMED$CONTROL_UNCONFIRMED" "" "$1: a token said confirmed or unrevoked"
-  assert_eq "$UNRECEIVED$STOP_LINES$WRITES_UNKNOWN" "" "$1: a token said never received, a stop or an unknown write"
-  assert_contains " $CONTROL_PENDING " " control1 " "$1: pending"
-  assert_contains "$out" "control1 failed its own start checks before its command ran (exit $n): no result" "$1"
-  assert_contains "$out" "control1 ended without reporting on its tokens: any it holds is NOT confirmed revoked" "$1"
-  assert_not_contains "$out" "possibly issued" "$1"
-  assert_not_contains "$out" "could not be revoked" "$1"
-  [[ ! -e "$T_TMP/ran" ]] || _t_fail "$1: the control ran"
-  gone_within "$c" "$1: the control"
-  gone_within "$k" "$1: its keeper"
-  rm -f "$T_TMP/fail-now"
-}
-test_a_control_without_a_complete_descriptor_list_is_never_a_result_even_whole() {
-  local case name spec e
-  short_copy -e "$(control_waits_sed)" -e "s#^readonly FD_LIST=\"/dev/fd\" #readonly FD_LIST=\"$T_TMP/fd-list\" #"
-  assert_eq "$FD_LIST" "$T_TMP/fd-list" "the copy's descriptor list"
-  for case in "no list|none" "an empty list|" "an entry not a number|0 1 2 x" "no 0, 1 and 2|5"; do
-    IFS='|' read -r name spec <<<"$case"
-    rm -rf "$T_TMP/fd-list"
-    if [[ "$spec" != none ]]; then
-      mkdir "$T_TMP/fd-list"
-      for e in $spec; do : >"$T_TMP/fd-list/$e"; done
-    fi
-    failed_start_whole "$name"
-  done
-}
-test_a_control_with_a_descriptor_left_open_is_never_a_result_even_whole() {
-  # shellcheck disable=SC2016 # sed's own program: the script's text
-  short_copy -e "$(control_waits_sed)" -e 's/eval "exec \$fd>&-"/:/'
-  # shellcheck disable=SC2016 # the script's own text
-  assert_not_contains "$(declare -f close_inherited)" 'exec $fd>&-' "the copy's closing switched off"
-  exec 250>"$T_TMP/held"
-  failed_start_whole "a descriptor left open"
-  exec 250>&-
-}
-test_a_control_whose_channels_are_not_its_own_is_never_a_result_even_whole() {
-  local orig case name expr
-  short_copy -e "$(control_waits_sed)"
-  orig="$(declare -f control_start)"
-  # (\&: escaped for sed's replacement.)
-  for case in "0 not its gate|exec </dev/null >/dev/null 2>\&1 3>\&-" "1 not /dev/null|exec 2>/dev/null 3>\&-" \
-    "2 not /dev/null|exec >/dev/null 3>\&-"; do
-    IFS='|' read -r name expr <<<"$case"
-    # sed, not ${…/…/…}: bash 3.2 ends that pattern at its first /.
-    eval "$(printf '%s\n' "$orig" | sed "s#exec >/dev/null 2>&1 3>&-#$expr#")"
-    assert_contains "$(declare -f control_start)" "${expr//\\/}" "$name: the copy of control_start"
-    failed_start_whole "$name"
-  done
-  eval "$orig"
-}
-test_a_control_whose_gate_shuts_without_a_line_is_never_a_result_even_whole() {
-  # shellcheck disable=SC2016 # sed's own program: \$g is perl's $g
-  short_copy -e "$(control_waits_sed)" -e 's/syswrite(\$g, "go\\n");/close($g); undef $g;/'
-  # shellcheck disable=SC2016 # perl's own $g
-  assert_contains "$CONTROL_KEEPER" 'close($g); undef $g;' "the copy's keeper"
-  failed_start_whole "its gate shut, no line"
-}
-
-# Round 127g (owner): a guard against today's changes, NOT proof that a control's name can never repeat.
-# Controls are numbered in control_token, in the shell that calls it. Today it is called in two places only,
-# each in its command's own shell (an if: not in $( ), ( ), into or a pipe), each command run once per
-# process from main, and neither control's command (nor what app_session calls) starts a control. A change
-# that adds a caller or calls it otherwise fails here and needs its own look at names; what a repeated name
-# does is tested below.
-test_controls_are_started_in_two_places_only_today() {
-  local f
-  load
-  end_stand_in_run
-  assert_eq "$(grep 'control_token [a-z_]' "$GT" | grep -v '^[[:space:]]*#')" "  if control_token mint_token; then ctl=ok; fi
-  if control_token app_session; then ctl=ok; fi" "control_token's callers"
-  assert_contains "$(declare -f cmd_key_check)" "if control_token mint_token; then" "cmd_key_check"
-  assert_contains "$(declare -f cmd_unsuspend_check)" "if control_token app_session; then" "cmd_unsuspend_check"
-  assert_eq "$(grep -E 'cmd_(key|unsuspend)_check' "$GT" | grep -v '^[[:space:]]*#')" "cmd_key_check() {
-cmd_unsuspend_check() {
-    key-check) cmd_key_check ;;
-    unsuspend-check) cmd_unsuspend_check ;;" "where the two commands are defined and run"
-  for f in mint_token app_session load_app need_app_identity need_installation_scope; do
-    declare -F "$f" >/dev/null || _t_fail "$f: not defined"
-    assert_not_contains "$(declare -f "$f")" "control_token" "$f starts a control"
-  done
-}
-
-# Round 127g (owner): what a repeated name does. A second control named as the first, in the same folder,
-# is not run: no pipe is reused, no keeper starts, nothing is signalled, no result, it stays pending (NOT
-# confirmed), and the run says so. (It passed before this round too: it guards that behaviour.)
-test_a_second_control_of_the_same_name_is_not_run() {
-  local req
-  short_copy
-  ran_cmd() { echo ran >>"$T_TMP/ran"; }
-  keeper_trace
-  req="$CONTROL_REQ"
-  rm -f "$T_TMP/ran"
-  control_start ran_cmd
-  keeper_read 10
-  control_end "" >"$T_TMP/out1"
-  assert_eq "$CONTROL_RC" 80 "the first control's result"
-  keeper_trace
-  CONTROL_REQ="$req"
-  control_start ran_cmd >"$T_TMP/out2" 2>&1
-  assert_eq "$CONTROL_WRAP" "" "a keeper for the second"
-  control_end "" >>"$T_TMP/out2"
-  assert_contains "$(cat "$T_TMP/out2")" "note: no request pipe could be made for control1: it was not run"
-  assert_eq "$CONTROL_RC" "" "the second's result"
-  assert_contains " $CONTROL_PENDING " " control1 " "the second pending"
-  assert_eq "$(grep -c . "$T_TMP/ran")" 1 "commands run"
-  assert_not_contains "$(cat "$CONTROL_TRACE/trace")" "keeper " "a keeper started for the second"
-}
-
-# Round 127f (owner; proposal section 8, 10.7): recorded as unresolved, NOT accepted for live use.
-# After its control is stopped outright, a request the control had started goes on: here a stand-in
-# for a token request, started through into (so its answer goes to a file in WORK), answers after the
-# control's KILL with a token-shaped stand-in, and that answer lands in WORK after the run has ended;
-# nothing removes it. The run says so. The test ends the stand-in if it is still there.
-test_a_request_the_control_started_may_outlive_its_kill() {
-  local n=0
-  cleanup_stubs
-  # shellcheck disable=SC2016 # the stand-in's own shell expands $$ and $1
-  late_request() { /bin/sh -c 'echo $$ >"$1"; exec /bin/sleep 8' _ "$T_TMP/late-pid"; printf 'stand-in answer %s\n' "$(fake_token)"; }
-  late_cmd() { trap '' TERM; local a; into a late_request; }
-  # shellcheck disable=SC2016 # run inside the stopped run: $PPID there is the run itself
-  stopped_run_cleanup 0 "" '/bin/sh -c "/bin/sleep 1; kill -TERM \$PPID" & control_token late_cmd; echo "NEXT TEST ACTION"'
-  assert_exit 143 "$RC" "the run's status (137: still running after 20s)"
-  assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "NOT confirmed: control1 (no result);" "the control"
-  assert_contains "$OUT" "note: what control1 started is not stopped here: a GitHub request of its already started (a token's issue or revocation) may still reach GitHub after this clean-up, and its answer, which may hold a token, may be written to the work folder $T_TMP/work (an open limit, not accepted)"
-  while ! grep -q -F -s "$(fake_token)" "$T_TMP/work"/out.* && ((n++ < 100)); do /bin/sleep 0.1; done
-  [[ "$(grep -l -F -s "$(fake_token)" "$T_TMP/work"/out.* | wc -l | tr -d ' ')" == 1 ]] || _t_fail "the late answer did not land in the work folder"
-  end_helper "$(cat "$T_TMP/late-pid" 2>/dev/null)" "the late request's stand-in"
-}
-
-# Round 127f (owner; proposal 10.8, 10.9): the run signals nothing in its control code but signal 0 to
-# its keeper (kill -0 sends nothing), and uses no kill_tree there; the keeper's text has no STOP, starts
-# no program (no fork, system, exec, backticks) and signals in one place only, its own child, with TERM
-# or KILL; every line that closes fd 8 for what it starts closes fds 7 and 9 too, and the control
-# closes all four first.
-test_the_run_signals_no_control_process() {
-  local f l bad="" re='(^[[:space:]]*|[;&|!(][[:space:]]*)(kill|kill_tree)[[:space:]]'
-  load
-  end_stand_in_run
-  for f in control_token control_start control_pipes control_ask control_wait control_stop control_read control_line \
-    control_line_read control_until control_end control_notes control_judge control_collect; do
-    declare -F "$f" >/dev/null || _t_fail "$f: not defined"
-    while IFS= read -r l; do
-      [[ "$l" =~ $re ]] || continue
-      # shellcheck disable=SC2016 # the function's own text, as declare -f prints it
-      [[ "$l" == *'kill -0 "$CONTROL_WRAP"'* ]] || bad="$bad $f:[$l]"
-    done < <(declare -f "$f")
-  done
-  assert_eq "$bad" "" "a signal sent by the run's control code"
-  for l in STOP fork system exec '`'; do assert_not_contains "$CONTROL_KEEPER" "$l" "the keeper"; done
-  assert_eq "$(printf '%s\n' "$CONTROL_KEEPER" | grep -c 'kill(')" 1 "the keeper's signals"
-  # shellcheck disable=SC2016 # perl's own $n, $sig and $c
-  assert_contains "$CONTROL_KEEPER" 'my $n = kill($sig, $c);' "the keeper's one signal, to its child"
-  assert_eq "$(printf '%s\n' "$CONTROL_KEEPER" | grep -o 'signal("[A-Z]*"' | sort -u | tr '\n' ' ')" 'signal("KILL" signal("TERM" ' "the signals it sends"
-  # shellcheck disable=SC2016 # perl's own $kind
-  assert_contains "$CONTROL_KEEPER" 'signal($kind eq "kill" ? "KILL" : "TERM", "request");' "a request's signal"
-  bad=""
-  while IFS= read -r l; do
-    [[ "$l" == *"8<&-"* && ( "$l" != *"7>&-"* || "$l" != *"9>&-"* ) ]] && bad="$bad [$l]"
-  done <"$GT"
-  assert_eq "$bad" "" "a line that closes fd 8 but not fds 7 and 9"
-  # bash 3.2 prints a process substitution's text as written, not reformatted.
-  assert_contains "$(declare -f control_start)" "exec >/dev/null 2>&1 3>&- 7>&- 8<&- 9>&-"$'\n'"      defer_signals" "the control's first steps"
-}
-
-# Round 127 (owner): control_line's subshell ignores HUP, INT and TERM, yet never outlives its
-# deadline: a stop to the run (and to the subshell itself, as a terminal's would be) is acted on in
-# the run once the subshell has ended, and a run stopped outright (KILL) leaves it to end by its
-# deadline. Either way nothing is left: the run, alive 2s longer, has reaped it (a subshell ended but
-# not reaped would still answer kill -0). (INT can't be shown here: a background job starts with it
-# ignored, and such a signal can't be trapped.)
-test_control_lines_subshell_ends_by_its_deadline_and_is_reaped() {
-  local sig run writer helper start took
-  load
-  end_stand_in_run
-  for sig in TERM HUP KILL; do
-    : >"$T_TMP/run-out"
-    start="$(date +%s)"
-    (
-      trap 'echo "trap" >>"$T_TMP/run-out"' TERM HUP
-      exec 8< <(/bin/sleep 6)
-      echo "$!" >"$T_TMP/writer"
-      control_line 2
-      echo "returned [$CL_RC]" >>"$T_TMP/run-out"
-      /bin/sleep 2
-    ) >/dev/null 2>&1 &
-    run=$!
-    /bin/sleep 0.5
-    writer="$(cat "$T_TMP/writer")"
-    helper="$(pgrep -P "$run" | grep -vx "$writer")"
-    [[ "$helper" =~ ^[0-9]+$ ]] || _t_fail "$sig: control_line's subshell not found: [$helper]"
-    kill -"$sig" "$run"
-    [[ "$sig" == KILL ]] || kill -"$sig" "$helper"
-    while kill -0 "$helper" 2>/dev/null && (($(date +%s) - start < 6)); do /bin/sleep 0.1; done
-    took=$(($(date +%s) - start))
-    kill -0 "$helper" 2>/dev/null && _t_fail "$sig: control_line's subshell still running after ${took}s"
-    ((took <= 3)) || _t_fail "$sig: control_line's subshell ended after ${took}s, over its 2s"
-    wait "$run" 2>/dev/null
-    if [[ "$sig" != KILL ]]; then
-      assert_contains "$(cat "$T_TMP/run-out")" "trap" "$sig: the run's own trap"
-      assert_contains "$(cat "$T_TMP/run-out")" "returned [1]" "$sig: the read's timeout, the subshell not stopped (3: cut)"
-    fi
-    kill "$writer" 2>/dev/null
-  done
 }
 
 # Round 74 (SEC-2): an expired token gets HTTP 401 too. A revocation is confirmed only once GitHub
@@ -7454,14 +5663,13 @@ test_a_401_near_or_after_expiry_never_confirms_a_revocation() {
   for case in "a failed revocation, then expiry|echo 2 >\$T_TMP/delete-fails; echo 2 >\$T_TMP/expired; echo -120 >\$T_TMP/expiry-2|1|TOKEN token2 NOT confirmed revoked: expired, revocation not confirmed|NOT confirmed: token2 (expired, revocation not confirmed);" \
     "revoked, under a minute before expiry|echo 30 >\$T_TMP/expiry-2|1|TOKEN token2 NOT confirmed revoked: expired, revocation not confirmed|NOT confirmed: token2 (expired, revocation not confirmed);" \
     "a failed revocation, a 401 before expiry|echo 2 >\$T_TMP/delete-fails; echo 2 >\$T_TMP/expired|1|TOKEN token2 NOT confirmed revoked: a read with it gets HTTP 401, but GitHub never answered a revocation of it as done|NOT confirmed: token2 (revocation never answered as done);" \
-    "a control's token: a failed revocation, then expiry|echo 4 >\$T_TMP/delete-fails; echo 4 >\$T_TMP/expired; echo -120 >\$T_TMP/expiry-4; AFTER=1|1|note: a control's token could not be revoked, or its revocation not confirmed: control1-token4 (and any later token of control1's; why is not passed on)|NOT confirmed: control1-token4;" \
+    "a control's token: a failed revocation, then expiry|echo 4 >\$T_TMP/delete-fails; echo 4 >\$T_TMP/expired; echo -120 >\$T_TMP/expiry-4; AFTER=1|1|TOKEN token4 NOT confirmed revoked: expired, revocation not confirmed|NOT confirmed: token4 (expired, revocation not confirmed);" \
     "control: revoked, 90s before expiry|echo 90 >\$T_TMP/expiry-2|0|TOKEN token2 revoked: a read with it now gets HTTP 401|CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3; NOT confirmed: none;"; do
     IFS='|' read -r name setup rc_want line want <<<"$case"
     cleanup_stubs
     AFTER=""
     eval "$setup"
-    control_cmd() { request_token '{}'; }
-    stopped_run_cleanup 0 "" "${AFTER:+control_token control_cmd || true}"
+    stopped_run_cleanup 0 "" "${AFTER:+control_request mint_token_try || true}"
     assert_exit "$rc_want" "$RC" "$name: the run's status (137: still running after 20s)"
     assert_contains "$OUT" "$line" "$name"
     assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "$want" "$name"
@@ -7475,11 +5683,10 @@ test_a_token_with_an_unknown_expiry_is_never_confirmed() {
   local case name setup after want
   for case in "no expiry in GitHub's answer%echo none >\$T_TMP/expiry-2%%token2 (expiry unknown, revocation not confirmed)" \
     "a token with no record%:%TOKEN=\$(cleanup_token 5)%unnamed (expiry unknown, revocation not confirmed)" \
-    "a control's token with no expiry%echo none >\$T_TMP/expiry-4%control_token control_cmd || true%NOT confirmed: control1-token4;"; do
+    "a control's token with no expiry%echo none >\$T_TMP/expiry-4%control_request mint_token_try || true%token4 (expiry unknown, revocation not confirmed)"; do
     IFS='%' read -r name setup after want <<<"$case"
     cleanup_stubs
     eval "$setup"
-    control_cmd() { request_token '{}'; }
     stopped_run_cleanup 0 "" "$after"
     assert_exit 1 "$RC" "$name: the run's status (137: still running after 20s)"
     assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "CLEANUP INCOMPLETE" "$name"
@@ -8017,6 +6224,9 @@ test_a_tidy_up_write_that_times_out_is_settled_or_its_outcome_unknown() {
         said="CLEANUP FAIL the clean-up's time cap (${CLEANUP_SECS}s) was reached before the S2 runs in $REPO were cancelled" ;;
     esac
     assert_contains "$OUT" "$said" "$name"
+    # Round 131 (owner): this case failed once in a full run (evidence 316) and the library kept only its
+    # first line; if it fails again, its whole output is shown (shown_out).
+    [[ "$OUT" == *"$said"* ]] || shown_out "$name"
     last="$(printf '%s\n' "$OUT" | tail -n 1)"
     if [[ -n "$unknown" ]]; then
       assert_contains "$last" "CLEANUP INCOMPLETE: tokens confirmed revoked (HTTP 401): token1 token2 token3; NOT confirmed: none$closed; writes with outcome unknown (not retried, not reconciled: check them on GitHub): $unknown$left; not done: $undo (CLEANUP FAIL above);" "$name"
@@ -8969,59 +7179,6 @@ test_a_write_cut_short_by_a_stop_is_named_from_the_runs_memory() {
   assert_not_contains "$last" "can't be read" "a record read from a folder"
 }
 
-# Round 109, then round 110 (owner, 2026-11-25): a control's result is decided only by its own exit
-# status, which its wrapper (the only holder of the pipe, running no program) writes as its second and
-# last line; the control holds no pipe at all. So a "report" its own code or a program it starts
-# writes to any descriptor changes nothing: the decision stays what its real status says. A control
-# that dies before its clean-up has no result; one whose command fails still reports its tokens.
-test_a_controls_result_counts_only_whole_and_well_formed_through_its_pipe() {
-  local case name cmd works rc_want want bad
-  for case in "well formed|good_cmd||0|NOT confirmed: none;|" \
-    "its token still works|good_cmd|4|1|NOT confirmed: control1-token4;|control1-token4" \
-    "its own code writes a forged report to every descriptor|self_forge_cmd|4|1|NOT confirmed: control1-token4;|control1-token4" \
-    "a program it starts writes a forged report|forge_cmd|4|1|NOT confirmed: control1-token4;|control1-token4" \
-    "its command fails|fail_cmd||0|NOT confirmed: none;|" \
-    "it dies before it reports|vanish_cmd||1|NOT confirmed: control1 (no result);|control1-token4"; do
-    IFS='|' read -r name cmd works rc_want want bad <<<"$case"
-    cleanup_stubs
-    printf '%s\n' "$works" >"$T_TMP/works"
-    : >"$T_TMP/leak"
-    mkdir -p "$T_TMP/bin"
-    # shellcheck disable=SC2016 # the stand-in's own lines are single-quoted on purpose: it expands them
-    printf '%s\n' '#!/bin/bash' \
-      'for n in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do' \
-      '  [[ -p /dev/fd/$n ]] || continue' \
-      '  { echo "CONTROL control1 status 81" >&$n; } 2>/dev/null && echo "gh fd $n" >>"$T_TMP/leak"' \
-      'done' 'exit 0' >"$T_TMP/bin/gh"
-    chmod 700 "$T_TMP/bin/gh"
-    export T_TMP
-    good_cmd() { request_token '{}'; ls -A "$WORK" >"$T_TMP/during"; }
-    self_forge_cmd() {
-      local n
-      request_token '{}'
-      for n in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-        [[ -p /dev/fd/$n ]] || continue
-        { echo "CONTROL control1 status 81" >&"$n"; } 2>/dev/null && echo "control fd $n" >>"$T_TMP/self"
-      done
-      return 0
-    }
-    forge_cmd() { request_token '{}'; PATH="$T_TMP/bin:$PATH" with_timeout 5 app_gh_run api rate_limit >/dev/null 2>&1; }
-    fail_cmd() { request_token '{}'; return 9; }
-    vanish_cmd() { request_token '{}'; /bin/sh -c 'kill -KILL $PPID'; /bin/sleep 1; }
-    : >"$T_TMP/self"
-    stopped_run_cleanup 0 "" "control_token $cmd || true"
-    assert_exit "$rc_want" "$RC" "$name: the run's status (137: still running after 20s)"
-    ((SECS <= REVOKE_SECS + CLEANUP_SECS + 3)) || _t_fail "$name: took ${SECS}s"
-    assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "$want" "$name"
-    [[ -z "$bad" ]] || assert_not_contains "$(printf '%s\n' "$OUT" | tail -n 1 | sed 's/NOT confirmed:.*//')" "$bad" "$name: confirmed"
-    case "$name" in
-      "well formed") assert_eq "$(grep -c '^control\.' "$T_TMP/during" || true)" 0 "$name: a control's record file in the work folder" ;;
-      "a program"*) assert_eq "$(cat "$T_TMP/leak")" "" "$name: a started program had a pipe open to write to" ;;
-      "its own code"*) assert_eq "$(cat "$T_TMP/self")" "" "$name: the control's own shell had a pipe open to write to" ;;
-    esac
-  done
-}
-
 # Round 109 (owner, 2026-11-25): the app's JWT never reaches a file or an argument: it goes to curl on
 # its standard input, through a pipe. A token request's answer, which holds the new token, is held in
 # memory, never in a file, even while curl runs; nothing is left in the work folder or the temp folder.
@@ -9132,147 +7289,6 @@ test_no_credential_reaches_an_argument_a_log_or_a_kept_file() {
     f="$(grep -rl -e "$t" -e "$enc" "$WORK" 2>/dev/null || true)"
     assert_eq "$f" "" "token$n in a file left in the work folder"
   done
-}
-
-# Round 110 (owner, 2026-11-25): a control's decision comes only from its wrapper's status line, the
-# control's real exit status as control_exit encodes it (64 marker, 32 its command failed, 16 every
-# token it was issued confirmed, 8 a token possibly issued and never received, 4 a request with no
-# answer in time, 2 a write of unknown outcome, 1 one token issued, named as request_token names it).
-# Anything else on the pipe (a cut line, another line, a status without the marker, a signal's
-# status, bits that disagree, nothing) is no result.
-test_a_controls_decision_comes_only_from_its_wrappers_status_line() {
-  local case name lines partial want
-  load
-  end_stand_in_run
-  # Round 129 (owner, review round 115's C1/SEC-1): a result needs its keeper's whole end line just before its
-  # status, agreeing with it; a status alone, or any other shape, is none.
-  # Round 130 (owner, review round 116's C1/SEC-1): and its pipe read to its end ("open": not); a record of one
-  # kind twice is none. The third field: 1, the last line cut; open, the pipe's end not read.
-  for case in "clean, one token%CONTROL control1 ended exit 81|CONTROL control1 status 81%%yes:control1-token4" \
-    "a whole pair, its pipe's end not read (round 130)%CONTROL control1 ended exit 81|CONTROL control1 status 81%open%none" \
-    "asked to stop twice (round 130)%CONTROL control1 asked term|CONTROL control1 asked term|CONTROL control1 ended exit 81|CONTROL control1 status 81%%none" \
-    "told to stop twice (round 130)%CONTROL control1 sent term request|CONTROL control1 sent term deadline|CONTROL control1 ended exit 81|CONTROL control1 status 81%%none" \
-    "bytes counted twice for one pipe (round 130)%CONTROL control1 stray term 3|CONTROL control1 stray term 3|CONTROL control1 ended exit 81|CONTROL control1 status 81%%none" \
-    "a stop of each kind asked, one sent (round 130)%CONTROL control1 asked term|CONTROL control1 sent term request|CONTROL control1 asked kill|CONTROL control1 ended exit 81|CONTROL control1 status 81%%yes:control1-token4" \
-    "clean, its command failed%CONTROL control1 ended exit 113|CONTROL control1 status 113%%yes:control1-token4" \
-    "one token not confirmed%CONTROL control1 ended exit 65|CONTROL control1 status 65%%no:control1-token4" \
-    "a request with no answer in time%CONTROL control1 ended exit 69|CONTROL control1 status 69%%stop" \
-    "a token possibly never received%CONTROL control1 ended exit 73|CONTROL control1 status 73%%unrec" \
-    "a write of unknown outcome%CONTROL control1 ended exit 82|CONTROL control1 status 82%%write" \
-    "its token not confirmed, yet no token%CONTROL control1 ended exit 64|CONTROL control1 status 64%%none" \
-    "a cut line%CONTROL control1 ended exit 81|CONTROL control1 status 81%1%none" \
-    "a status with no end line (round 129)%CONTROL control1 status 81%%none" \
-    "a status with no end line, its command failed (round 129)%CONTROL control1 status 113%%none" \
-    "its end with no status (round 129)%CONTROL control1 ended exit 81%%none" \
-    "its status, then its end (round 129)%CONTROL control1 status 81|CONTROL control1 ended exit 81%%none" \
-    "its end, then two status lines (round 129)%CONTROL control1 ended exit 81|CONTROL control1 status 81|CONTROL control1 status 81%%none" \
-    "two whole pairs (round 129)%CONTROL control1 ended exit 81|CONTROL control1 status 81|CONTROL control1 ended exit 81|CONTROL control1 status 81%%none" \
-    "another control's end, then its status (round 129)%CONTROL control2 ended exit 81|CONTROL control1 status 81%%none" \
-    "its end, then another control's status (round 129)%CONTROL control1 ended exit 81|CONTROL control2 status 81%%none" \
-    "an end by signal 9, its status (round 129)%CONTROL control1 ended signal 9|CONTROL control1 status 137%%none" \
-    "its end cut short, then its status (round 129)%CONTROL control1 ended ex|CONTROL control1 status 81%%none" \
-    "its end, then a cut status (round 129)%CONTROL control1 ended exit 81|CONTROL control1 stat%%none" \
-    "its pair, then its keeper's failed write (round 129)%CONTROL control1 ended exit 81|CONTROL control1 status 81|CONTROL control1 failed write%%none" \
-    "part of its pair, then its keeper's failed write (round 129)%CONTROL control1 ended exit 81|CONTROL c|CONTROL control1 failed write%%none" \
-    "a line before the status%CONTROL control1 token4 confirmed|CONTROL control1 status 81%%none" \
-    "a status without the marker%CONTROL control1 status 17%%none" \
-    "a signal's status%CONTROL control1 status 137%%none" \
-    "another control's status%CONTROL control2 status 81%%none" \
-    "nothing%%%none" \
-    "its end, then its status (round 127f)%CONTROL control1 ended exit 81|CONTROL control1 status 81%%yes:control1-token4" \
-    "asked and told to stop first%CONTROL control1 asked term|CONTROL control1 sent term request|CONTROL control1 ended exit 81|CONTROL control1 status 81%%yes:control1-token4" \
-    "bytes counted before its end%CONTROL control1 stray term 3|CONTROL control1 ended exit 81|CONTROL control1 status 81%%yes:control1-token4" \
-    "an end that disagrees%CONTROL control1 ended exit 80|CONTROL control1 status 81%%none" \
-    "an end by a signal, an exit's status%CONTROL control1 ended signal 17|CONTROL control1 status 81%%none" \
-    "two end lines%CONTROL control1 ended exit 81|CONTROL control1 ended exit 81|CONTROL control1 status 81%%none" \
-    "its end not just before its status%CONTROL control1 ended exit 81|CONTROL control1 stray term 3|CONTROL control1 status 81%%none" \
-    "a line after its status%CONTROL control1 status 81|CONTROL control1 asked kill%%none" \
-    "two status lines%CONTROL control1 status 81|CONTROL control1 status 81%%none" \
-    "lost, then a status%CONTROL control1 lost|CONTROL control1 status 81%%none" \
-    "a keeper's failure, then its end%CONTROL control1 failed internal|CONTROL control1 sent kill error|CONTROL control1 ended exit 81|CONTROL control1 status 81%%none" \
-    "unended%CONTROL control1 sent kill deadline|CONTROL control1 unended%%none" \
-    "a number with a leading zero%CONTROL control1 ended exit 081|CONTROL control1 status 081%%none" \
-    "a count of no bytes%CONTROL control1 stray term 0|CONTROL control1 status 81%%none" \
-    "a signal sent for an unknown reason%CONTROL control1 sent term because|CONTROL control1 status 81%%none" \
-    "a stop asked of an unknown kind%CONTROL control1 asked stop|CONTROL control1 status 81%%none"; do
-    IFS='%' read -r name lines partial want <<<"$case"
-    CONTROL_NAME=control1 CONTROL_MINTED_AT=3 CONTROL_PENDING=" control1" CONTROL_CONFIRMED="" CONTROL_UNCONFIRMED=""
-    CONTROL_UNREC="" UNRECEIVED="" STOP_LINES="" WRITES_UNKNOWN="" CONTROL_PARTIAL="" CONTROL_EOF=1
-    [[ "$partial" != 1 ]] || CONTROL_PARTIAL=1
-    [[ "$partial" != open ]] || CONTROL_EOF=""
-    CONTROL_LINES="$(printf '%s' "$lines" | tr '|' '\n')"
-    [[ -z "$CONTROL_LINES" ]] || CONTROL_LINES="$CONTROL_LINES"$'\n'
-    control_judge control1 >/dev/null
-    CONTROL_PENDING="$(printf '%s' "$CONTROL_PENDING" | tr -s ' ')"
-    [[ "$CONTROL_PENDING" != " " ]] || CONTROL_PENDING=""
-    case "$want" in
-      yes:*) assert_eq "$CONTROL_CONFIRMED|$CONTROL_UNCONFIRMED|$CONTROL_PENDING" " ${want#yes:}||" "$name" ;;
-      no:*) assert_eq "$CONTROL_CONFIRMED|$CONTROL_UNCONFIRMED|$CONTROL_PENDING" "| ${want#no:}|" "$name" ;;
-      stop) assert_contains "$STOP_LINES" "a request of control1's got no answer within its limit" "$name"
-        assert_eq "$CONTROL_CONFIRMED" "" "$name" ;;
-      unrec) assert_contains "$UNRECEIVED" "control1-token5 unknown {}" "$name"
-        assert_eq "$CONTROL_CONFIRMED" "" "$name" ;;
-      write) assert_contains "$WRITES_UNKNOWN" "control1's writes" "$name" ;;
-      none) assert_eq "$CONTROL_CONFIRMED|$CONTROL_UNCONFIRMED|$CONTROL_PENDING" "|| control1" "$name: no result" ;;
-    esac
-  done
-}
-
-# Round 110 (owner: "don't claim the pipe is exclusive until that is demonstrated"): while a control
-# runs, the one process holding its pipe's write end is its wrapper (round 127f: the keeper, perl, the
-# wrapper after its exec); the control itself and what it starts hold neither end. Shown with lsof: the
-# run's read end (fd 8) names its peer, and every process is listed that has that peer open.
-test_only_the_wrapper_holds_a_controls_pipe() {
-  local peer holders
-  cleanup_stubs
-  hold_cmd() { request_token '{}'; /bin/sleep 3 3>&- 8<&-; }
-  # shellcheck disable=SC2016 # run inside the stopped run: $PPID there is the run itself
-  stopped_run_cleanup 0 "" '/bin/sh -c "echo \$PPID" >$T_TMP/run-pid; (/bin/sleep 1.5; lsof -nP -a -p "$(cat $T_TMP/run-pid)" -d 8 >$T_TMP/lsof-8 2>&1; lsof -nP -w >$T_TMP/lsof-all 2>&1) 3>&- 8<&- & ck=$!; control_token hold_cmd || true; wait $ck'
-  assert_exit 0 "$RC" "the run's status (137: still running after 20s)"
-  peer="$(awk '$4 ~ /^8/ && $5 == "PIPE" { print $NF }' "$T_TMP/lsof-8" | sed 's/^->//')"
-  [[ "$peer" == 0x* ]] || _t_fail "the run's fd 8 is not a pipe: $(cat "$T_TMP/lsof-8")"
-  holders="$(awk -v p="$peer" '$5 == "PIPE" && $6 == p { print $1 " " $2 }' "$T_TMP/lsof-all" | sort -u)"
-  assert_eq "$(printf '%s\n' "$holders" | grep -c .)" 1 "the processes holding the pipe's write end: $holders"
-  assert_contains "$holders" "perl" "the one holder is the keeper (perl)"
-}
-
-# Round 110 (owner: "test every external-program path"): every program found on PATH that the
-# control's code, the token request, the clean-up's token work and the run's own handling of a control
-# run is replaced by a stand-in that notes any pipe it holds on fds 3-20 and whether it can read fd 8,
-# then runs the real one. A control is run through to its end; no stand-in held a pipe there.
-test_no_program_on_a_controls_paths_holds_a_pipe() {
-  local f w p words list="" missing=""
-  cleanup_stubs
-  words="$(for f in control_token control_start control_wait control_read control_until control_end control_judge control_exit control_begin \
-    control_collect control_pipes control_ask control_notes close_inherited control_channels request_token settle_register settle_list settle_tokens revoke_token token_refused revocation_judged expiry_of \
-    kind_of unconfirmed_why outstanding_drop say redact into into_req into_settle capture with_timeout kill_tree nap pause call_secs \
-    in_time call_budget write_out write_done write_unknown one_line answer_expected write_checked write_resolved stop_requests job_wait jobs_drop timeout_check \
-    request_timed_out stop_note request_what request_writes defer_signals resume_signals; do declare -f "$f"; done |
-    tr ';|&(){}`$' '\n' | sed -E 's/^[[:space:]]+//; s/^(if|then|else|elif|while|until|do|done|for|in|case|esac|!|local|export|time|exec)[[:space:]]+//' |
-    awk '{ print $1 }' | grep -E '^[a-z][a-z0-9_-]*$' | sort -u)"
-  mkdir -p "$T_TMP/sbin"
-  for w in $words; do
-    [[ "$(type -t "$w")" == file ]] || continue
-    p="$(type -P "$w")"
-    list="$list $w"
-    # shellcheck disable=SC2016 # the stand-in's own lines are single-quoted on purpose: it expands them
-    printf '%s\n' '#!/bin/bash' \
-      'for n in 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do' \
-      '  [[ -p /dev/fd/$n ]] && echo "'"$w"' holds a pipe on fd $n" >>"$T_TMP/leak"' \
-      'done' \
-      '{ : <&8; } 2>/dev/null && echo "'"$w"' can read fd 8" >>"$T_TMP/leak"' \
-      "exec $p \"\$@\"" >"$T_TMP/sbin/$w"
-    chmod 700 "$T_TMP/sbin/$w"
-  done
-  for w in date jq sed grep sleep pgrep; do [[ " $list " == *" $w "* ]] || missing="$missing $w"; done
-  assert_eq "$missing" "" "programs the paths use, not found by the scan"
-  : >"$T_TMP/leak"
-  export T_TMP
-  good_cmd() { request_token '{}'; }
-  PATH="$T_TMP/sbin:$PATH" stopped_run_cleanup 0 "" "control_token good_cmd || true"
-  assert_exit 0 "$RC" "the run's status (137: still running after 20s)"
-  assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "control1-token4; NOT confirmed: none;" "the control's token"
-  assert_eq "$(sort -u "$T_TMP/leak")" "" "programs that held a pipe or the run's end of a control's"
 }
 
 # Round 110: bash 3.2 keeps a copy of a descriptor it redirects for a builtin or a function call on fd

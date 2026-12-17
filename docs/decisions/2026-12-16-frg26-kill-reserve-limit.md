@@ -6,6 +6,12 @@
   security SEC-1 for that scope. Wording corrected after review-lens round 115's security SEC-2 (a KILL
   requested is not an end seen), and after review-lens round 116 (a report needs the keeper's pipe read to its
   end; what its test shows); the accepted trade-off is unchanged.
+- **No longer applies (2026-12-17, round 132):** the owner approved option B's approach 1
+  (work/FRG-26-permissions-isolation/option-b-proposal.md): A9's and E1's controls are ordinary requests in
+  the step's own shell (control_request), with no control process, keeper or KILL reserve. A control's token
+  is the run's own and is settled by the clean-up like any other, so there is no late result for the reserve
+  to lose. This record is kept as the decision that was in force for rounds 128-131; nothing in it is
+  accepted for anything else.
 - **Owner's words:** "Keep the 8-second reserve. I explicitly accept the conservative loss of a late result for
   this stage 1 sequence: cleanup remains INCOMPLETE and tokens NOT confirmed."
 
