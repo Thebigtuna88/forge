@@ -3454,6 +3454,140 @@ test_an_incomplete_4xx_answer_never_settles_a_token_request() {
   done
 }
 
+# Round 135 (owner, 2026-12-18; review round 120's C3 = SEC-1): a 4xx answer settles a token request (nothing issued)
+# only as exactly one JSON object (RFC 8259), whitespace around it allowed. Two values, text after it, another type,
+# JSON jq alone takes (nan, Infinity, 01, .5, +1, a byte-order mark) or ill-formed UTF-8 leave it possibly issued,
+# never received: reported, the run stopped, into its bounded clean-up. Through mint_token, two cases through a
+# control too; one token request each, none after.
+test_a_4xx_settles_a_token_request_only_as_one_json_object() {
+  local case name body want after
+  for case in "two objects|{} {}|unreceived" \
+    "a string, then an object|\"Forbidden\" {}|unreceived" \
+    "two objects, no space|{\"message\":\"Forbidden\"}{\"message\":\"x\"}|unreceived" \
+    "an object, then text|{\"message\":\"Forbidden\"} x|unreceived" \
+    "a string|\"Forbidden\"|unreceived" \
+    "an array|[]|unreceived" \
+    "nothing|<none>|unreceived" \
+    "a nan|{\"message\":\"Forbidden\",\"n\":nan}|unreceived" \
+    "an Infinity|{\"message\":\"Forbidden\",\"n\":Infinity}|unreceived" \
+    "a leading zero|{\"message\":\"Forbidden\",\"n\":01}|unreceived" \
+    "a bare fraction|{\"message\":\"Forbidden\",\"n\":.5}|unreceived" \
+    "a plus sign|{\"message\":\"Forbidden\",\"n\":+1}|unreceived" \
+    "a byte-order mark|<bom>{\"message\":\"Forbidden\"}|unreceived" \
+    "ill-formed UTF-8|{\"message\":\"Forbidden<ff>\"}|unreceived" \
+    "one object, whitespace in and after it|{\"message\":<nl>\"Forbidden\"}  <tab>|refused" \
+    "one object, every JSON form|{\"message\":\"Forbidden\",\"errors\":[1,-0.5e3,true,false,null,{\"x\":\"\\u00e9\\n<e9>\"}]}|refused"; do
+    IFS='|' read -r name body want <<<"$case"
+    body="${body//<none>/}" body="${body//<bom>/$'\xef\xbb\xbf'}" body="${body//<ff>/$'\xff'}"
+    body="${body//<nl>/$'\n'}" body="${body//<tab>/$'\t'}" body="${body//<e9>/$'\xc3\xa9'}"
+    for after in mint_token "control_request mint_token_try"; do
+      [[ "$after" == mint_token || "$name" == "two objects" || "$name" == "a nan" ]] || continue
+      cleanup_stubs
+      printf '%s' "$body" >"$T_TMP/answer-body"
+      : >"$T_TMP/token-requests"
+      jwt_call() {
+        [[ "$1" != POST ]] || echo "$2" >>"$T_TMP/token-requests"
+        LAST_HTTP=403 LAST_OUT="$(cat "$T_TMP/answer-body")" JWT_RC=0 JWT_ERR=""
+        return 1
+      }
+      stopped_run_cleanup 0 "" "$after"'; echo "NEXT TEST ACTION"'
+      assert_eq "$(grep -c . "$T_TMP/token-requests")" 1 "$name, $after: token requests"
+      if [[ "$want" == unreceived ]]; then
+        assert_not_contains "$OUT" "NEXT TEST ACTION" "$name, $after: a test action after it"
+        assert_contains "$OUT" "TOKEN token4 possibly issued, never received" "$name, $after"
+        assert_contains "$OUT" "its expiry is unknown" "$name, $after"
+        assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "possibly issued, never received: token4" "$name, $after"
+      else
+        assert_not_contains "$OUT" "never received" "$name, $after: one whole object called possibly issued"
+        assert_contains "$OUT" "GitHub refused the token request (HTTP 403)" "$name, $after"
+      fi
+    done
+  done
+}
+
+# Round 135 (owner, 2026-12-18; review round 120's C1, C2): A9's and E1's own token requests, attempt and control
+# alike, stop the step when the answer did not end whole and cleanly, before any further test action or token
+# request. A token in it (a failed transfer's answer, two JSON values, text after it, JSON jq alone takes) is
+# registered, its revocation sent, and the clean-up checks it (NOT confirmed: no expiry it can trust), never called
+# never received; with no token, it is possibly issued, its expiry unknown. In a stopped run with the real clean-up.
+test_an_incomplete_token_request_in_a9_or_e1_stops_the_step() {
+  local path pname step which n answer name http body rc want whole shown=no
+  for path in "A9's attempt|key|attempt|1" "A9's control|key|control|2" "E1's attempt|suspend|attempt|1" \
+    "E1's control|unsuspend|control|1"; do
+    IFS='|' read -r pname step which n <<<"$path"
+    for answer in "a token in a failed transfer's answer|201|{\"token\":\"<t4>\",\"expires_at\":\"2026-|18|token" \
+      "a token in two JSON values|201|<whole> {}|0|token" \
+      "a token, then text|201|<whole> x|0|token" \
+      "a token in JSON jq alone takes|201|<whole-nan>|0|token" \
+      "no token, a failed transfer|201|<none>|18|unreceived"; do
+      IFS='|' read -r name http body rc want <<<"$answer"
+      cleanup_stubs
+      whole="$(stub_meta 4 | jq -c --arg t "$(cleanup_token 4)" --argjson p "$WANT_PERMS" --arg r "$REPO" \
+        '{token: $t, expires_at, repository_selection: "selected", permissions: $p, repositories: [{full_name: $r}]}')"
+      body="${body//<t4>/$(cleanup_token 4)}" body="${body//<none>/}"
+      body="${body//<whole-nan>/${whole%\}},\"n\":nan\}}" body="${body//<whole>/$whole}"
+      need_owner() { :; }
+      assert_throwaway() { :; }
+      HELD_LOCKED=1 HELD="$T_TMP/held-tokens.env" STATE="$T_TMP/frg26-state"
+      rm -rf "$STATE" "$T_TMP/keys"
+      mkdir -m 700 "$T_TMP/keys"
+      APP_KEY="$T_TMP/keys/app.pem"
+      : >"$APP_KEY"
+      : >"$T_TMP/keys/app-new.pem"
+      chmod 600 "$APP_KEY" "$T_TMP/keys/app-new.pem"
+      # A held token for each step, so a step that goes on reads it.
+      printf 'HELD_KEYOLD=%s\nHELD_KEYOLD_AT=%s\nHELD_SUSPEND=%s\nHELD_SUSPEND_AT=%s\n' "$(fake_token)" "$(date +%s)" \
+        "$(fake_token)" "$(date +%s)" >"$HELD"
+      chmod 600 "$HELD"
+      [[ "$step" != unsuspend ]] || { state_set E1 "refused HTTP-403"; state_set E1_HELD ok; state_set E1_AFTER none; }
+      load_app() { :; }
+      load_app_try() { :; }
+      need_app_identity() { INSTALLATION_ID=77; }
+      need_app_identity_try() { INSTALLATION_ID=77; }
+      make_jwt() { JWT_KEY="$APP_KEY" JWT=jwt.stand-in.value; }
+      printf '%s\n%s\n%s\n%s\n' "$http" "$rc" "$which" "$step" >"$T_TMP/answer"
+      printf '%s' "$body" >"$T_TMP/answer-body"
+      : >"$T_TMP/token-requests"
+      jwt_call() {
+        case "$1 $2" in
+          "GET app/installations"*)
+            LAST_HTTP=200 JWT_RC=0 LAST_OUT='[{"id":77,"account":{"login":"Thebigtuna88"},"suspended_at":"2026-11-02T00:00:00Z"}]'
+            return 0 ;;
+        esac
+        echo "$2" >>"$T_TMP/token-requests"
+        # A9's attempt before its control: refused, whole and clean.
+        if [[ "$(sed -n 4p "$T_TMP/answer")" == key && "$(sed -n 3p "$T_TMP/answer")" == control && "$JWT_KEY" == "$T_TMP/keys/app.pem" ]]; then
+          LAST_HTTP=401 JWT_RC=0 JWT_ERR="" LAST_OUT='{"message":"A JSON web token could not be decoded"}'
+          return 1
+        fi
+        LAST_HTTP="$(sed -n 1p "$T_TMP/answer")" JWT_RC="$(sed -n 2p "$T_TMP/answer")" LAST_OUT="$(cat "$T_TMP/answer-body")" JWT_ERR=""
+        [[ "$JWT_RC" == 0 ]] || JWT_ERR="curl: ($JWT_RC) stand-in transfer error"
+        [[ "$JWT_RC" == 0 && "$LAST_HTTP" =~ ^2 ]]
+      }
+      stopped_run_cleanup 0 "" "cmd_${step}_check"'; echo "NEXT TEST ACTION"'
+      assert_eq "$(grep -c . "$T_TMP/token-requests")" "$n" "$pname, $name: token requests"
+      assert_not_contains "$OUT" "NEXT TEST ACTION" "$pname, $name: a test action after it"
+      assert_not_contains "$OUT" "RESULT A9" "$pname, $name: a verdict"
+      assert_not_contains "$OUT" "RESULT E1" "$pname, $name: a verdict"
+      assert_not_contains "$OUT" "READING " "$pname, $name: a held token read"
+      assert_eq "$(grep -c '^app_gh Z ' "$T_TMP/calls")" 0 "$pname, $name: a request with a held token"
+      assert_not_contains "$OUT" "$(cleanup_token 4)" "$pname, $name: the token printed"
+      [[ "$step" != suspend ]] || assert_eq "$(state_get E1)" "pending HTTP-none" "$pname, $name: E1's observation"
+      if [[ "$want" == token ]]; then
+        assert_not_contains "$OUT" "never received" "$pname, $name: its token called never received"
+        assert_contains "$(cat "$T_TMP/calls")" "app_gh 4 api -X DELETE installation/token" "$pname, $name: its token's revocation"
+        assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "NOT confirmed: token4" "$pname, $name"
+      else
+        assert_contains "$OUT" "TOKEN token4 possibly issued, never received" "$pname, $name"
+        assert_contains "$OUT" "its expiry is unknown" "$pname, $name"
+        assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "possibly issued, never received: token4" "$pname, $name"
+        assert_eq "$(grep -c '^app_gh 4 ' "$T_TMP/calls")" 0 "$pname, $name: a request with a token4"
+      fi
+      if [[ $_T_CUR_FAILED -ne 0 && $shown == no ]]; then shown_out "$pname, $name"; shown=yes; fi
+    done
+  done
+}
+
 # Round 133 (owner; review round 118's SEC-2): a control's token request with no answer in time (a real into and
 # with_timeout around a curl that never answers) is the control's failure, recorded before the run stops; the
 # token it may have issued stays unresolved (possibly issued, never received); nothing is sent after it.

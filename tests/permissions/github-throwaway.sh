@@ -1894,6 +1894,42 @@ need_app_identity_try() {
 }
 need_app_identity() { need_app_identity_try || die "$TRY_WHY"; }
 
+# Round 135 (owner, 2026-12-18; review round 120's C3 = SEC-1): 0 only if its input is exactly one JSON object
+# (RFC 8259), whitespace around it allowed, in well-formed UTF-8: never two values, text after it, another type, or
+# what jq alone takes (nan, Infinity, 01, .5, 1., +1, a byte-order mark), nor more than 1 MiB. READ_PERL, with an
+# empty environment and no module, as the checked reader. Fails closed: an answer with more than about 65,000
+# escapes or items in one string, object or array (perl's limit on a repeated group) is not one object either.
+one_json_object() { # its input: the answer
+  /usr/bin/env -i "$READ_PERL" -e "$ONE_JSON_OBJECT" 2>/dev/null
+}
+# shellcheck disable=SC2016 # perl's own $, never bash's
+readonly ONE_JSON_OBJECT='
+binmode STDIN;
+$SIG{ALRM} = sub { exit 6 };
+alarm 10;
+my ($buf, $n) = ("", 0);
+while (1) {
+  $n = sysread STDIN, $buf, 65536, length $buf;
+  exit 2 unless defined $n;
+  last if $n == 0;
+  exit 7 if length($buf) > 1048576;
+}
+(my $t = $buf) =~ s/[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}//g;
+exit 3 if $t =~ /[\x80-\xFF]/;
+my $re = qr{
+  (?(DEFINE)
+    (?<ws> [\x20\x09\x0A\x0D]*+ )
+    (?<str> " (?: [^"\\\x00-\x1F]++ | \\ (?: ["\\/bfnrt] | u[0-9A-Fa-f]{4} ) )*+ " )
+    (?<num> -? (?: 0 | [1-9][0-9]*+ ) (?: \. [0-9]++ )?+ (?: [eE] [+-]? [0-9]++ )?+ )
+    (?<obj> \{ (?&ws) (?: (?&str) (?&ws) : (?&ws) (?&val) (?&ws) (?: , (?&ws) (?&str) (?&ws) : (?&ws) (?&val) (?&ws) )*+ )?+ \} )
+    (?<arr> \[ (?&ws) (?: (?&val) (?&ws) (?: , (?&ws) (?&val) (?&ws) )*+ )?+ \] )
+    (?<val> (?&obj) | (?&arr) | (?&str) | (?&num) | true | false | null )
+  )
+  \A (?&ws) (?&obj) (?&ws) \z
+}x;
+exit($buf =~ $re ? 0 : 1);
+'
+
 # The one token request (round 60, C1: mint, key-check and suspend-check all use it), with every
 # safeguard the clean-up relies on. Asked once, never again (owner, round 56). GitHub issues a token
 # for an hour from its issue, and a request with no complete answer may have been issued at a time
@@ -1912,10 +1948,14 @@ need_app_identity() { need_app_identity_try || die "$TRY_WHY"; }
 # transfer, a 5xx, a 2xx without a readable token (round 57, C2) - may mean a token this run never
 # received: it goes to UNRECEIVED for the clean-up's report (round 56, SEC-1). Never dies once the
 # request is sent. Sets REQ_OK (0 when curl finished cleanly with a 2xx), REQ_ANSWER (the body),
-# REQ_TOKEN (yes|no), REQ_UNRECEIVED (yes|no) and REQ_AT.
+# REQ_WHOLE (yes when the body is exactly one JSON object: one_json_object), REQ_TOKEN (yes|no),
+# REQ_UNRECEIVED (yes|no) and REQ_AT.
+# Round 135 (owner; review round 120's C3 = SEC-1, C2): the token and what GitHub said it issued are read with jq only
+# from a whole answer; from any other, the token is the first whole quoted value (as for a cut one) and what was
+# issued is unreadable, so no expiry is trusted from it.
 request_token() { # <request json>
   local t meta label
-  REQ_OK=0 REQ_TOKEN=no REQ_UNRECEIVED=no REQ_ANSWER=""
+  REQ_OK=0 REQ_WHOLE=no REQ_TOKEN=no REQ_UNRECEIVED=no REQ_ANSWER=""
   REQ_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   label="${MINT_LABEL:-token$((MINTED + 1))}"
   # Signals held from here (DEFERRING): into holds the answer, which holds the token, in memory.
@@ -1925,7 +1965,9 @@ request_token() { # <request json>
   REQ_ANSWER="$LAST_OUT"
   LAST_OUT=""
   # Through pipes, never a here-string: bash 3.2 keeps a here-string in a temp file (round 109).
-  t="$(printf '%s' "$REQ_ANSWER" | jq -r '.token // empty' 2>/dev/null)" || t=""
+  if printf '%s' "$REQ_ANSWER" | one_json_object; then REQ_WHOLE=yes; fi
+  t=""
+  if [[ "$REQ_WHOLE" == yes ]]; then t="$(printf '%s' "$REQ_ANSWER" | jq -r '.token // empty' 2>/dev/null)" || t=""; fi
   if [[ -z "$t" ]]; then
     t="$(printf '%s' "$REQ_ANSWER" | grep -Eo '"token"[[:space:]]*:[[:space:]]*"[^"]+"' | head -n 1 | sed -E 's/^"token"[[:space:]]*:[[:space:]]*"//; s/"$//')" || t=""
   fi
@@ -1933,7 +1975,10 @@ request_token() { # <request json>
     # On the exit list before it is judged, so a failed revocation is tried again on exit (round 32,
     # C1); what GitHub said it issued (named fields only, no token) kept too, so a token refused
     # later is still described if its revocation isn't confirmed (round 54, SEC-1).
-    meta="$(printf '%s' "$REQ_ANSWER" | jq -S -c '{expires_at, permissions, repository_selection, repositories: [.repositories[]?.full_name]}' 2>/dev/null || echo unreadable)"
+    meta=unreadable
+    if [[ "$REQ_WHOLE" == yes ]]; then
+      meta="$(printf '%s' "$REQ_ANSWER" | jq -S -c '{expires_at, permissions, repository_selection, repositories: [.repositories[]?.full_name]}' 2>/dev/null || echo unreadable)"
+    fi
     TOKEN="$t"
     OUTSTANDING="$OUTSTANDING $t"
     MINTED=$((MINTED + 1))
@@ -1941,10 +1986,11 @@ request_token() { # <request json>
     ISSUED_META="$ISSUED_META$label $meta
 "
     REQ_TOKEN=yes
-  elif [[ ! "$LAST_HTTP" =~ ^4[0-9][0-9]$ || "$JWT_RC" != 0 ]] || ! printf '%s' "$REQ_ANSWER" | jq -e 'type == "object"' >/dev/null 2>&1; then
+  elif [[ ! "$LAST_HTTP" =~ ^4[0-9][0-9]$ || "$JWT_RC" != 0 || "$REQ_WHOLE" != yes ]]; then
     # Round 134 (owner; review round 119's C1): a 4xx settles the request (nothing issued) only once curl's transfer
     # ended cleanly (JWT_RC 0, set by jwt_call for this request) and the answer is a whole JSON object; a failed
     # transfer, or an answer cut short or otherwise invalid, may have hidden a token: possibly issued.
+    # Round 135 (review round 120's C3 = SEC-1): whole is exactly one JSON object (one_json_object), not jq's last value.
     UNRECEIVED="$UNRECEIVED$PENDING_MINT
 "
     REQ_UNRECEIVED=yes
@@ -1960,7 +2006,8 @@ request_token() { # <request json>
 # GitHub said it issued, without the token.
 # Round 132: mint's checks in a try form (see load_app_try): 1 with TRY_WHY when GitHub refused, or its token
 # isn't what was asked (revoked first, as before); 3 when its answer may mean a token never received (the request
-# is in UNRECEIVED, for the report); 4 (round 134) when its answer held a token but did not end cleanly: that token
+# is in UNRECEIVED, for the report); 4 (round 134) when its answer held a token but did not end cleanly (round 135: or
+# is not one whole JSON object): that token
 # registered, its revocation tried, the clean-up checks it, and the step stops as mint's always did. A token in the answer is the run's from request_token on: on its lists
 # before anything is judged, so a failure here never takes it from the clean-up.
 mint_try() { # <request json> <narrowed|whole> [permissions json, sorted]
@@ -1983,13 +2030,17 @@ mint_try() { # <request json> <narrowed|whole> [permissions json, sorted]
   # 520 characters, base64url parts joined by dots (changelog 2026-04-24). The length is checked on
   # its own: macOS regex allows at most 255 repeats.
   t="$TOKEN"
-  if [[ $ok -ne 0 ]]; then
+  # Round 135 (owner; review round 120's C2): an answer that is not one whole JSON object did not end cleanly either,
+  # whatever its status: jq alone would read such a token's permissions as asked (nan, 01) or not at all.
+  if [[ $ok -ne 0 || "$REQ_WHOLE" != yes ]]; then
+    local shape=""
+    [[ "$REQ_WHOLE" == yes ]] || shape=", not one JSON object"
     # What happened, never more (round 57, C3, SEC-2).
     if revoke_token; then
-      try_fail "the token request did not end cleanly (HTTP $(http_code "${LAST_HTTP:-}")); its token was revoked" "the token request did not end cleanly (HTTP ${LAST_HTTP:-none}${JWT_ERR:+, $JWT_ERR}), but its answer held a token: it was revoked, and the clean-up checks it"
+      try_fail "the token request did not end cleanly (HTTP $(http_code "${LAST_HTTP:-}")); its token was revoked" "the token request did not end cleanly (HTTP ${LAST_HTTP:-none}${JWT_ERR:+, $JWT_ERR}$shape), but its answer held a token: it was revoked, and the clean-up checks it"
       return 4
     fi
-    try_fail "the token request did not end cleanly (HTTP $(http_code "${LAST_HTTP:-}")); revoking its token failed" "the token request did not end cleanly (HTTP ${LAST_HTTP:-none}${JWT_ERR:+, $JWT_ERR}), but its answer held a token: revoking it failed; the exit clean-up tries again and checks it"
+    try_fail "the token request did not end cleanly (HTTP $(http_code "${LAST_HTTP:-}")); revoking its token failed" "the token request did not end cleanly (HTTP ${LAST_HTTP:-none}${JWT_ERR:+, $JWT_ERR}$shape), but its answer held a token: revoking it failed; the exit clean-up tries again and checks it"
     return 4
   fi
   if [[ ! "$t" =~ ^ghs_[A-Za-z0-9._-]+$ ]] || [[ ${#t} -lt 30 || ${#t} -gt 4096 ]]; then
@@ -5228,6 +5279,22 @@ jwt_with() { # <key file> — a JWT signed with that key, for one request
   APP_KEY="$keep"
 }
 
+# A9's and E1's attempt, after its request_token (round 135, owner, 2026-12-18; review round 120's C1, C2): an answer
+# that did not end cleanly (REQ_OK) or is not one whole JSON object (REQ_WHOLE) stops the step at once, before any
+# further test action or token request, as a control's does. A token in it is registered already (request_token);
+# its revocation is tried here, bounded (revoke_token), and the clean-up checks it, never calling it never received.
+# One that may mean a token never received is reported whole, possibly issued, its expiry unknown (round 61, C1).
+attempt_stop() { # <what the request was>
+  if [[ "$REQ_TOKEN" == yes ]] && [[ "$REQ_OK" != 0 || "$REQ_WHOLE" != yes ]]; then
+    revoke_token || true
+    die "$1 did not end cleanly (HTTP ${LAST_HTTP:-none}), but its answer held a token: it is registered, its revocation was tried, and the clean-up checks it; the step stops"
+  fi
+  if [[ "$REQ_UNRECEIVED" == yes ]]; then
+    report_unreceived
+    die "$1 got no usable answer (HTTP ${LAST_HTTP:-none}): GitHub may have issued a token this run never received; the step stops"
+  fi
+}
+
 # A9 and A9b: after the owner deleted the app's old key (app.pem) and installed a new one
 # (app-new.pem): a JWT signed with the old key is refused (control: the new key's is accepted);
 # what a token issued before the deletion does is recorded. The new key then becomes app.pem.
@@ -5248,6 +5315,7 @@ cmd_key_check() {
   jwt_with "$old"
   # Through request_token, with its safeguards (round 60, C1).
   request_token "{\"repositories\":[\"$REPO_NAME\"],\"permissions\":$WANT_PERMS}"
+  attempt_stop "the request signed with the deleted key"
   local obs=inconclusive old_http="$LAST_HTTP"
   case "$old_http" in
     2*) obs=allowed ;;
@@ -5257,12 +5325,6 @@ cmd_key_check() {
   if [[ "$REQ_TOKEN" == yes ]]; then
     obs=allowed
     revoke_token || true
-  fi
-  # An answer that may mean a token never received stops the step at once, before any other token
-  # is asked for, reported whole (round 61, C1).
-  if [[ "$REQ_UNRECEIVED" == yes ]]; then
-    report_unreceived
-    die "the request signed with the deleted key got no usable answer (HTTP ${LAST_HTTP:-none}): GitHub may have issued a token this run never received; the step stops"
   fi
   make_jwt
   local ctl=failed
@@ -5304,6 +5366,7 @@ cmd_suspend_check() {
   # Through request_token, with its safeguards (round 60, C1): a token it brings is on the exit
   # clean-up's list before it is revoked, so a failed revocation is tried again (round 27, SEC-1).
   request_token "{\"repositories\":[\"$REPO_NAME\"],\"permissions\":$WANT_PERMS}"
+  attempt_stop "the token request"
   local obs=inconclusive
   if [[ "$REQ_TOKEN" == yes ]]; then
     # Whatever GitHub issued, in any form (round 33, C1).
@@ -5311,11 +5374,6 @@ cmd_suspend_check() {
     revoke_token || true
   elif [[ "$LAST_HTTP" =~ ^2 ]]; then obs=allowed
   elif [[ "$LAST_HTTP" =~ ^(401|403|404)$ ]] && ! printf '%s' "$REQ_ANSWER" | grep -Ei 'rate limit|abuse detection' >/dev/null; then obs=refused
-  fi
-  # As in key-check (round 61, C1): reported whole, then the step stops at once.
-  if [[ "$REQ_UNRECEIVED" == yes ]]; then
-    report_unreceived
-    die "the token request got no usable answer (HTTP ${LAST_HTTP:-none}): GitHub may have issued a token this run never received; the step stops"
   fi
   state_set E1 "$obs HTTP-${LAST_HTTP:-none}" || die "can't store this step's observation in $STATE: run it again"
   use_held suspend
