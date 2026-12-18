@@ -3437,10 +3437,9 @@ test_an_incomplete_4xx_answer_never_settles_a_token_request() {
           assert_contains "$OUT" "TOKEN token4 possibly issued, never received" "$name, $after"
           assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "possibly issued, never received: token4" "$name, $after" ;;
         token)
+          # Round 136 (owner): the token recovered, and the request still possibly issued.
           assert_not_contains "$OUT" "NEXT TEST ACTION" "$name, $after: a test action after it"
-          assert_not_contains "$OUT" "never received" "$name, $after: its token called never received"
-          assert_contains "$(cat "$T_TMP/calls")" "app_gh 4 api -X DELETE installation/token" "$name, $after: its token's revocation"
-          assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "NOT confirmed: token4" "$name, $after" ;;
+          assert_recovered "$name, $after" 4 ;;
         refused)
           assert_not_contains "$OUT" "never received" "$name, $after: a whole refusal called possibly issued"
           if [[ "$after" == mint_token ]]; then
@@ -3505,26 +3504,132 @@ test_a_4xx_settles_a_token_request_only_as_one_json_object() {
   done
 }
 
+# Round 136 (owner, 2026-12-18; review round 121's C1-C4 = SEC-1, SEC-2): a token request's answer counts as a
+# token issued only after a clean transfer, as exactly one JSON object whose one token is a nonempty string, and
+# only then is its expiry trusted. From any other, every whole string token that can be safely parsed is recovered
+# (each once), registered as token4-<i>, its revocation sent, and NOT confirmed by the clean-up (no expiry it can
+# trust); never a cut or misread piece, a number, a boolean, an array or an object; and the request itself stays
+# possibly issued, never received, its expiry unknown, recovered tokens or not. Through mint_token, in a stopped run
+# with the real clean-up; one token request each.
+test_a_token_answer_counts_only_whole_clean_and_with_one_string_token() {
+  local case name http rc body want t4 t5 t4u whole shown=no
+  t4="$(cleanup_token 4)" t5="$(cleanup_token 5)"
+  # Stand-in token 4 with its last letter (Q) written as a JSON escape.
+  t4u="${t4%Q}$(printf '\\%s0051' u)"
+  for case in "two objects, a token in each|201|0|{\"token\":\"<t4>\"} {\"token\":\"<t5>\"}|4 5" \
+    "two objects, the same token|201|0|{\"token\":\"<t4>\"} {\"token\":\"<t4>\"}|4" \
+    "one object naming its token twice|201|0|{\"token\":\"<t4>\",\"token\":\"<t5>\"}|4 5" \
+    "an escaped quote in a token|201|0|{\"token\":\"<t4>\\\"x\"} x|none" \
+    "an escaped letter in a token, decoded|201|0|{\"token\":\"<t4u>\"} x|4" \
+    "a space in a token|201|0|{\"token\":\"<t4> x\"}|none" \
+    "an answer cut inside its token|201|18|{\"token\":\"<t4cut>|none" \
+    "an object cut after its whole token|201|18|{\"token\":\"<t4>\",\"expires_at\":\"20|4" \
+    "a token after text that is not JSON|201|0|nan {\"token\":\"<t4>\"}|none" \
+    "a number|201|0|{\"token\":123}|none" \
+    "a boolean|201|0|{\"token\":true}|none" \
+    "an array holding a token|201|0|{\"token\":[\"<t4>\"]}|none" \
+    "an object holding a token|201|0|{\"token\":{\"token\":\"<t4>\"}}|none" \
+    "an empty string|201|0|{\"token\":\"\"}|none" \
+    "null|201|0|{\"token\":null}|none" \
+    "a number in an answer that is not one object|201|0|{\"token\":123} x|none" \
+    "a failed transfer, an otherwise valid object|201|18|<whole>|4" \
+    "a refusal holding a token, whole and clean|403|0|<whole>|4" \
+    "a whole, clean token answer|201|0|<whole>|accepted"; do
+    IFS='|' read -r name http rc body want <<<"$case"
+    cleanup_stubs
+    whole_tokens_only
+    whole="$(stub_meta 4 | jq -c --arg t "$t4" --argjson p "$WANT_PERMS" --arg r "$REPO" \
+      '{token: $t, expires_at, repository_selection: "selected", permissions: $p, repositories: [{full_name: $r}]}')"
+    body="${body//<whole>/$whole}" body="${body//<t4u>/$t4u}" body="${body//<t4cut>/${t4:0:20}}"
+    body="${body//<t4>/$t4}" body="${body//<t5>/$t5}"
+    printf '%s\n%s\n' "$http" "$rc" >"$T_TMP/answer"
+    printf '%s' "$body" >"$T_TMP/answer-body"
+    : >"$T_TMP/token-requests"
+    jwt_call() {
+      [[ "$1" != POST ]] || echo "$2" >>"$T_TMP/token-requests"
+      LAST_HTTP="$(sed -n 1p "$T_TMP/answer")" JWT_RC="$(sed -n 2p "$T_TMP/answer")" LAST_OUT="$(cat "$T_TMP/answer-body")" JWT_ERR=""
+      [[ "$JWT_RC" == 0 ]] || JWT_ERR="curl: ($JWT_RC) stand-in transfer error"
+      [[ "$JWT_RC" == 0 && "$LAST_HTTP" =~ ^2 ]]
+    }
+    stopped_run_cleanup 0 "" 'mint_token; echo "NEXT TEST ACTION"'
+    assert_eq "$(grep -c . "$T_TMP/token-requests")" 1 "$name: token requests"
+    assert_not_contains "$OUT" "$t4" "$name: a token printed"
+    assert_not_contains "$OUT" "$t5" "$name: a token printed"
+    assert_eq "$(grep -c . "$T_TMP/not-whole")" 0 "$name: a request with a piece of a token, or what is no token"
+    case "$want" in
+      accepted)
+        assert_contains "$OUT" "NEXT TEST ACTION" "$name"
+        assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3 token4; NOT confirmed: none; nothing left undone" "$name" ;;
+      none)
+        assert_not_contains "$OUT" "NEXT TEST ACTION" "$name: a test action after it"
+        assert_recovered "$name" ;;
+      *)
+        assert_not_contains "$OUT" "NEXT TEST ACTION" "$name: a test action after it"
+        # shellcheck disable=SC2086 # the stand-in numbers, one word each
+        assert_recovered "$name" $want ;;
+    esac
+    if [[ $_T_CUR_FAILED -ne 0 && $shown == no ]]; then shown_out "$name"; shown=yes; fi
+  done
+}
+
+# Round 136: the tokens recovered from an answer that did not count (stand-in numbers, in the order they came): each
+# registered as token4-<i>, its revocation sent, NOT confirmed for want of an expiry the run can trust, never called
+# never received; the request itself possibly issued, never received, its expiry unknown; no request with any other
+# token of the run's but the three before it (and the held ones, Z).
+assert_recovered() { # <case> [stand-in number…]
+  local name="$1" i=0 k last others
+  shift
+  last="$(printf '%s\n' "$OUT" | tail -n 1)"
+  assert_contains "$OUT" "TOKEN token4 possibly issued, never received" "$name"
+  assert_contains "$OUT" "its expiry is unknown" "$name"
+  assert_contains "$last" "possibly issued, never received: token4" "$name"
+  assert_not_contains "$last" "never received: token4-" "$name: a recovered token called never received"
+  for k in "$@"; do
+    i=$((i + 1))
+    assert_contains "$(cat "$T_TMP/calls")" "app_gh $k api -X DELETE installation/token" "$name: stand-in token $k's revocation"
+    assert_contains "$last" "token4-$i (expiry unknown, revocation not confirmed)" "$name: stand-in token $k"
+  done
+  assert_not_contains "$last" "token4-$((i + 1))" "$name: more tokens registered than recovered"
+  others="$(grep -E '^app_gh ' "$T_TMP/calls" | grep -c -v -E "^app_gh [123Z$(printf '%s' "$*" | tr -d ' ')] ")" || true
+  assert_eq "$others" 0 "$name: a request with no token of the run's recovered from it"
+}
+
+# Round 136: after cleanup_stubs, a request made with anything but a whole stand-in token (cleanup_token, or a held
+# fake_token) is logged in not-whole (its length only).
+whole_tokens_only() {
+  eval "stub_$(declare -f app_gh)"
+  app_gh() {
+    [[ -z "$TOKEN" || "$TOKEN" == "$(cleanup_token "${TOKEN:11:1}")" || "$TOKEN" == "$(fake_token)" ]] || echo "${#TOKEN}" >>"$T_TMP/not-whole"
+    stub_app_gh "$@"
+  }
+  : >"$T_TMP/not-whole"
+}
+
 # Round 135 (owner, 2026-12-18; review round 120's C1, C2): A9's and E1's own token requests, attempt and control
 # alike, stop the step when the answer did not end whole and cleanly, before any further test action or token
 # request. A token in it (a failed transfer's answer, two JSON values, text after it, JSON jq alone takes) is
-# registered, its revocation sent, and the clean-up checks it (NOT confirmed: no expiry it can trust), never called
-# never received; with no token, it is possibly issued, its expiry unknown. In a stopped run with the real clean-up.
+# registered, its revocation sent, and the clean-up checks it (NOT confirmed: no expiry it can trust). Round 136
+# (owner): every whole string token recovered (two objects, two tokens; a failed transfer of an otherwise valid
+# object), never a piece of one, and the request itself still possibly issued, its expiry unknown; with no token,
+# the same. In a stopped run with the real clean-up.
 test_an_incomplete_token_request_in_a9_or_e1_stops_the_step() {
   local path pname step which n answer name http body rc want whole shown=no
   for path in "A9's attempt|key|attempt|1" "A9's control|key|control|2" "E1's attempt|suspend|attempt|1" \
     "E1's control|unsuspend|control|1"; do
     IFS='|' read -r pname step which n <<<"$path"
-    for answer in "a token in a failed transfer's answer|201|{\"token\":\"<t4>\",\"expires_at\":\"2026-|18|token" \
-      "a token in two JSON values|201|<whole> {}|0|token" \
-      "a token, then text|201|<whole> x|0|token" \
-      "a token in JSON jq alone takes|201|<whole-nan>|0|token" \
+    for answer in "a token in a failed transfer's answer|201|{\"token\":\"<t4>\",\"expires_at\":\"2026-|18|4" \
+      "a token in two JSON values|201|<whole> {}|0|4" \
+      "a token, then text|201|<whole> x|0|4" \
+      "a token in JSON jq alone takes|201|<whole-nan>|0|4" \
+      "two objects, a token in each|201|<whole> {\"token\":\"<t5>\"}|0|4 5" \
+      "a failed transfer, an otherwise valid object|201|<whole>|18|4" \
       "no token, a failed transfer|201|<none>|18|unreceived"; do
       IFS='|' read -r name http body rc want <<<"$answer"
       cleanup_stubs
+      whole_tokens_only
       whole="$(stub_meta 4 | jq -c --arg t "$(cleanup_token 4)" --argjson p "$WANT_PERMS" --arg r "$REPO" \
         '{token: $t, expires_at, repository_selection: "selected", permissions: $p, repositories: [{full_name: $r}]}')"
-      body="${body//<t4>/$(cleanup_token 4)}" body="${body//<none>/}"
+      body="${body//<t4>/$(cleanup_token 4)}" body="${body//<t5>/$(cleanup_token 5)}" body="${body//<none>/}"
       body="${body//<whole-nan>/${whole%\}},\"n\":nan\}}" body="${body//<whole>/$whole}"
       need_owner() { :; }
       assert_throwaway() { :; }
@@ -3572,11 +3677,12 @@ test_an_incomplete_token_request_in_a9_or_e1_stops_the_step() {
       assert_not_contains "$OUT" "READING " "$pname, $name: a held token read"
       assert_eq "$(grep -c '^app_gh Z ' "$T_TMP/calls")" 0 "$pname, $name: a request with a held token"
       assert_not_contains "$OUT" "$(cleanup_token 4)" "$pname, $name: the token printed"
+      assert_not_contains "$OUT" "$(cleanup_token 5)" "$pname, $name: the token printed"
+      assert_eq "$(grep -c . "$T_TMP/not-whole")" 0 "$pname, $name: a request with a piece of a token"
       [[ "$step" != suspend ]] || assert_eq "$(state_get E1)" "pending HTTP-none" "$pname, $name: E1's observation"
-      if [[ "$want" == token ]]; then
-        assert_not_contains "$OUT" "never received" "$pname, $name: its token called never received"
-        assert_contains "$(cat "$T_TMP/calls")" "app_gh 4 api -X DELETE installation/token" "$pname, $name: its token's revocation"
-        assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "NOT confirmed: token4" "$pname, $name"
+      if [[ "$want" != unreceived ]]; then
+        # shellcheck disable=SC2086 # the stand-in numbers, one word each
+        assert_recovered "$pname, $name" $want
       else
         assert_contains "$OUT" "TOKEN token4 possibly issued, never received" "$pname, $name"
         assert_contains "$OUT" "its expiry is unknown" "$pname, $name"
@@ -5375,7 +5481,9 @@ test_mint_says_so_when_revoking_a_token_from_a_failed_transfer_fails() {
   out="$(MINT_LABEL=P2; mint '{"permissions":{"metadata":"read"}}' narrowed '{"metadata":"read"}' 2>&1)" || rc=$?
   assert_exit 2 "$rc"
   assert_not_contains "$out" "it was revoked"
-  assert_contains "$out" "revoking it failed"
+  # Round 136: every token recovered from such an answer, named by label (P2-1).
+  assert_not_contains "$out" "were revoked"
+  assert_contains "$out" "revoking the token(s) recovered from it (P2-1) failed"
 }
 
 # Round 57 (C1): the request is recorded before it is sent, so a signal while it is out still reaches
