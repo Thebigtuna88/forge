@@ -56,6 +56,8 @@
 # (hold-token); a revocation that fails is reported, and that token works until its hour runs out.
 # Whether a revocation stops GitHub's stateless tokens at once is Unconfirmed until A5 (plan 4.3).
 # Must run on macOS /bin/bash 3.2.
+# Round 137 (owner, 2026-12-18): never traced, whatever SHELLOPTS says (the handoffs' bash -p ignores it anyway).
+set +o xtrace
 set -uo pipefail
 PATH=/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin
 export PATH
@@ -179,9 +181,37 @@ die() {
 }
 
 redact() { # <text> — no token or JWT ever reaches the screen or a log
-  local s="$1" t
-  for t in $TOKEN $REVOKED_TOKENS $OUTSTANDING $REDACT_ONLY $JWT; do s="${s//"$t"/[REDACTED]}"; done
+  local s="$1" t n=0 next
+  # Round 137 (owner; review round 122's SEC-1): longest first, so a token that holds another is hidden whole,
+  # never left showing around the other's mark.
+  for t in $TOKEN $REVOKED_TOKENS $OUTSTANDING $REDACT_ONLY $JWT; do [[ ${#t} -le $n ]] || n=${#t}; done
+  while [[ $n -gt 0 ]]; do
+    next=0
+    for t in $TOKEN $REVOKED_TOKENS $OUTSTANDING $REDACT_ONLY $JWT; do
+      if [[ ${#t} -eq $n ]]; then s="${s//"$t"/[REDACTED]}"; elif [[ ${#t} -lt $n && ${#t} -gt $next ]]; then next=${#t}; fi
+    done
+    n=$next
+  done
   printf '%s' "$s"
+}
+
+# Round 137 (owner, 2026-12-18; review round 122's C1): a token is looked up by its whole value only, compared
+# exactly, never by a pattern: one that ends, starts or holds another is never taken for it. A list is split only on
+# spaces, which no token holds (token_answer's form), and an ISSUED entry (label=token) only at its first "=",
+# the end of its label, which never holds one.
+in_list() { # <list> <word> — 0 if one of the list's words is exactly <word>
+  local w
+  for w in $1; do
+    if [[ "$w" == "$2" ]]; then return 0; fi
+  done
+  return 1
+}
+issued_has() { # <token> — 0 if ISSUED holds exactly that token
+  local e
+  for e in $ISSUED; do
+    if [[ "${e#*=}" == "$1" ]]; then return 0; fi
+  done
+  return 1
 }
 
 say() { redact "$*"; printf '\n'; }
@@ -269,9 +299,9 @@ cleanup_tokens_first() { # <status> <start>
 # reported like the rest.
 settle_register() {
   local t
-  if [[ -n "$TOKEN" && " $OUTSTANDING $HELD_KEPT " != *" $TOKEN "* ]]; then OUTSTANDING="$OUTSTANDING $TOKEN"; fi
+  if [[ -n "$TOKEN" ]] && ! in_list "$OUTSTANDING $HELD_KEPT" "$TOKEN"; then OUTSTANDING="$OUTSTANDING $TOKEN"; fi
   for t in $OUTSTANDING; do
-    [[ " $ISSUED " == *"=$t "* ]] || ISSUED="$ISSUED unnamed=$t"
+    issued_has "$t" || ISSUED="$ISSUED unnamed=$t"
   done
 }
 
@@ -285,7 +315,7 @@ settle_list() {
   local e t
   for e in $ISSUED; do
     t="${e#*=}"
-    [[ " $CONFIRMED_TOKENS $HELD_KEPT " == *" $t "* || " $UNCONFIRMABLE " == *" $t:"* ]] || printf '%s\n' "$e"
+    in_list "$CONFIRMED_TOKENS $HELD_KEPT" "$t" || unconfirmable "$t" || printf '%s\n' "$e"
   done
   return 0
 }
@@ -301,8 +331,8 @@ settle_tokens() { # <why>
   for pass in new again; do
     for e in $(settle_list); do
       t="${e#*=}" label="${e%%=*}"
-      [[ " $OUTSTANDING " == *" $t "* ]] || continue
-      if [[ " $before " == *" $t "* ]]; then [[ $pass == again ]] || continue; else [[ $pass == new ]] || continue; fi
+      in_list "$OUTSTANDING" "$t" || continue
+      if in_list "$before" "$t"; then [[ $pass == again ]] || continue; else [[ $pass == new ]] || continue; fi
       if ! call_budget; then
         if [[ $pass == new ]]; then say "TOKEN $label revocation not tried: $1"; else say "TOKEN $label revocation not tried again: $1"; fi
         continue
@@ -321,7 +351,7 @@ settle_tokens() { # <why>
     if token_refused "$t" "$CALL_BUDGET"; then
       revocation_judged "$label" "$t"
     else
-      [[ " $OUTSTANDING " == *" $t "* ]] || OUTSTANDING="$OUTSTANDING $t"
+      in_list "$OUTSTANDING" "$t" || OUTSTANDING="$OUTSTANDING $t"
       why="$(evidence)"
       [[ $LAST_RC -ne 124 ]] || why="no answer within its time limit"
       say "TOKEN $label NOT confirmed revoked: a read with it did not get HTTP 401 ($why)"
@@ -339,7 +369,7 @@ revocation_judged() { # <label> <token>
   now=$(date +%s)
   if ! exp="$(expiry_of "$1")"; then kind=unknown
   elif [[ $((now + 60)) -gt $exp ]]; then kind=expired
-  elif [[ " $REVOKE_OK " != *" $2 "* ]]; then kind=unanswered
+  elif ! in_list "$REVOKE_OK" "$2"; then kind=unanswered
   fi
   outstanding_drop "$2"
   if [[ -z "$kind" ]]; then
@@ -366,10 +396,22 @@ expiry_of() { # <label>
 }
 
 kind_of() { # <token> — why a read refused it but its revocation can't be confirmed, if so
-  local k
-  [[ " $UNCONFIRMABLE " == *" $1:"* ]] || return 0
-  k="${UNCONFIRMABLE##* "$1":}"
-  printf '%s' "${k%% *}"
+  local e
+  # Each entry token:kind, taken apart at its last ":", where its kind starts, which never holds one (round 137).
+  for e in $UNCONFIRMABLE; do
+    if [[ "${e%:*}" == "$1" ]]; then
+      printf '%s' "${e##*:}"
+      return 0
+    fi
+  done
+  return 0
+}
+unconfirmable() { # <token> — 0 if a read refused it but its revocation can't be confirmed (kind_of)
+  local e
+  for e in $UNCONFIRMABLE; do
+    if [[ "${e%:*}" == "$1" ]]; then return 0; fi
+  done
+  return 1
 }
 
 unconfirmed_why() { # <kind> — how the last line names it
@@ -386,8 +428,8 @@ cleanup_summary() {
   local e t yes="" no="" held="" tokens unknown left
   for e in $ISSUED; do
     t="${e#*=}"
-    if [[ " $HELD_KEPT " == *" $t "* ]]; then held="$held ${e%%=*}"
-    elif [[ " $CONFIRMED_TOKENS " == *" $t "* ]]; then yes="$yes ${e%%=*}"
+    if in_list "$HELD_KEPT" "$t"; then held="$held ${e%%=*}"
+    elif in_list "$CONFIRMED_TOKENS" "$t"; then yes="$yes ${e%%=*}"
     else no="$no ${e%%=*}$(unconfirmed_why "$(kind_of "$t")")"
     fi
   done
@@ -1848,7 +1890,10 @@ jwt_call() { # <method> <path> [json body]
     err="$(printf '%s\n' "$out" | tail -n 1 | sed 's/^FRG26-ERR *//')"
     out="$(printf '%s\n' "$out" | sed '$d')"
   fi
-  LAST_OUT="$(redact "$out")"
+  # Round 137 (owner; review round 122's SEC-1): for the token request alone (JWT_KEEP, request_token's own), the body
+  # as it came, so the tokens in it are read before anything is redacted from it; request_token takes it at once.
+  if [[ -n "${JWT_KEEP:-}" ]]; then LAST_OUT="$out"; else LAST_OUT="$(redact "$out")"; fi
+  out=""
   JWT_ERR="$(redact "${err:+curl: ($JWT_RC) $err}" | cut -c1-200)"
   [[ $JWT_RC -eq 0 && "$LAST_HTTP" =~ ^2[0-9][0-9]$ ]]
 }
@@ -2023,8 +2068,15 @@ exit 0;
 # <label>-<i>, nothing it says trusted (its expiry unknown), and the request itself stays possibly issued, never
 # received (UNRECEIVED, with what was recovered from it in RECOVERED_FROM): recovery never settles it. A 4xx settles
 # a request (nothing issued) only after a clean transfer, as one whole JSON object with no token field.
+# Round 137 (owner, 2026-12-18; review round 122's SEC-1, C1): the answer is read as it came (jwt_call's body before
+# any redaction, kept in this function's memory only), so a token that holds one of the run's is recovered whole;
+# every token it brings is registered before anything is said, and only then is REQ_ANSWER made, redacted, and the
+# body let go (a cleared variable: no claim that the memory it held is erased). A token is the run's already only
+# when it is one of the run's exactly (issued_has, in_list), never one that ends, starts or holds it.
 request_token() { # <request json>
-  local LC_ALL=C t meta label read i
+  local LC_ALL=C t meta label read i raw
+  # shellcheck disable=SC2034 # read by jwt_call, which this request calls: the body as it came
+  local JWT_KEEP=1
   local -a got
   # token_answer's line: each token of the characters it allows only (no space, quote, backslash, * ? [).
   local form='^[01] [0-9]+ [0-9]+( []!#-)+->@-Z^-~]+)*$'
@@ -2035,10 +2087,10 @@ request_token() { # <request json>
   defer_signals
   PENDING_MINT="$label $REQ_AT $1"
   jwt_call POST "app/installations/$INSTALLATION_ID/access_tokens" "$1" || REQ_OK=1
-  REQ_ANSWER="$LAST_OUT"
+  raw="$LAST_OUT"
   LAST_OUT=""
   # Through pipes, never a here-string: bash 3.2 keeps a here-string in a temp file (round 109).
-  read="$(printf '%s' "$REQ_ANSWER" | token_answer)" || read=""
+  read="$(printf '%s' "$raw" | token_answer)" || read=""
   # Unreadable: not whole, and a token field whose value does not count.
   [[ "$read" =~ $form ]] || read="0 0 1"
   # shellcheck disable=SC2206 # digits and tokens with no space or * ? [ (form): one word each, never a file pattern
@@ -2049,18 +2101,18 @@ request_token() { # <request json>
     # C1); what GitHub said it issued (named fields only, no token) kept too, so a token refused
     # later is still described if its revocation isn't confirmed (round 54, SEC-1).
     t="${got[3]}"
-    meta="$(printf '%s' "$REQ_ANSWER" | jq -S -c '{expires_at, permissions, repository_selection, repositories: [.repositories[]?.full_name]}' 2>/dev/null || echo unreadable)"
     TOKEN="$t"
     OUTSTANDING="$OUTSTANDING $t"
     MINTED=$((MINTED + 1))
     ISSUED="$ISSUED $label=$t"
+    meta="$(printf '%s' "$raw" | jq -S -c '{expires_at, permissions, repository_selection, repositories: [.repositories[]?.full_name]}' 2>/dev/null || echo unreadable)"
     ISSUED_META="$ISSUED_META$label $meta
 "
     REQ_ACCEPTED=yes REQ_TOKEN=yes
   else
     i=0
     for t in "${got[@]:3}"; do
-      if [[ " $ISSUED " == *"=$t "* || " $HELD_KEPT " == *" $t "* ]]; then continue; fi
+      if issued_has "$t" || in_list "$HELD_KEPT" "$t"; then continue; fi
       i=$((i + 1))
       OUTSTANDING="$OUTSTANDING $t"
       MINTED=$((MINTED + 1))
@@ -2083,6 +2135,11 @@ request_token() { # <request json>
       REQ_UNRECEIVED=yes
     fi
   fi
+  # Every token it brought registered: only now the answer, and curl's message, redacted of them too.
+  REQ_ANSWER="$(redact "$raw")"
+  JWT_ERR="$(redact "$JWT_ERR")"
+  raw="" read="" t=""
+  got=()
   # The pending record goes only once the token is registered or the answer settled.
   PENDING_MINT=""
   resume_signals
@@ -2191,7 +2248,7 @@ revoke_token() { # [seconds] DELETE /installation/token, which GitHub documents 
     return 124
   fi
   # A network hang can't hold it: at most CALL_SECS, less near the clean-up's cap (rounds 52, 53).
-  [[ " $REVOKE_SENT " == *" $TOKEN "* ]] || REVOKE_SENT="$REVOKE_SENT $TOKEN"
+  in_list "$REVOKE_SENT" "$TOKEN" || REVOKE_SENT="$REVOKE_SENT $TOKEN"
   with_timeout "$secs" app_gh api -X DELETE installation/token >/dev/null 2>&1 || rc=$?
   if [[ $rc -ne 0 ]]; then say "note: revoking a token failed or timed out; GitHub expires it within an hour"; fi
   REVOKED_TOKENS="$REVOKED_TOKENS $TOKEN"
@@ -2362,8 +2419,12 @@ no_answer() { # <status> — why a bounded call failed, for its CLEANUP FAIL lin
 }
 
 outstanding_drop() { # <token> — revoked or held: no longer this run's to revoke on exit
-  local s=" $OUTSTANDING "
-  OUTSTANDING="${s// $1 / }"
+  local t s=""
+  # That token exactly, never by a pattern (round 137).
+  for t in $OUTSTANDING; do
+    if [[ "$t" != "$1" ]]; then s="$s $t"; fi
+  done
+  OUTSTANDING="$s"
 }
 
 revoke_outstanding() { # the current token, then every other token this run minted and still owns
@@ -2378,7 +2439,7 @@ revoke_outstanding() { # the current token, then every other token this run mint
   # went out for it, here or before, and was not confirmed, or none ever did (the cap came first).
   for t in $OUTSTANDING; do
     n=$((n + 1))
-    [[ " $REVOKE_SENT " != *" $t "* ]] || sent=$((sent + 1))
+    ! in_list "$REVOKE_SENT" "$t" || sent=$((sent + 1))
   done
   if [[ $n -gt 0 ]]; then
     say "note: $n token(s) of this run still outstanding: $sent with a revocation request sent and not confirmed, $((n - sent)) with none sent (the clean-up's time cap was reached); GitHub expires each within an hour of its issue"
@@ -4011,7 +4072,7 @@ probe_settle_tokens() {
   local e t label
   for e in $ISSUED; do
     t="${e#*=}" label="${e%%=*}"
-    [[ " $PROBE_CONFIRMED " != *" $t "* ]] || continue
+    ! in_list "$PROBE_CONFIRMED" "$t" || continue
     if ! call_budget; then
       say "TOKEN $label not checked: the clean-up's time cap (${CLEANUP_SECS}s) was reached"
       continue
@@ -4020,7 +4081,7 @@ probe_settle_tokens() {
     revoke_token "$CALL_BUDGET" || true
     if ! call_budget; then
       say "TOKEN $label revocation tried, not checked: the clean-up's time cap (${CLEANUP_SECS}s) was reached"
-      [[ " $OUTSTANDING " == *" $t "* ]] || OUTSTANDING="$OUTSTANDING $t"
+      in_list "$OUTSTANDING" "$t" || OUTSTANDING="$OUTSTANDING $t"
       continue
     fi
     if token_refused "$t" "$CALL_BUDGET"; then
@@ -4029,7 +4090,7 @@ probe_settle_tokens() {
       say "TOKEN $label revoked: a read with it now gets HTTP 401"
     else
       PROBE_FAILS=$((PROBE_FAILS + 1))
-      [[ " $OUTSTANDING " == *" $t "* ]] || OUTSTANDING="$OUTSTANDING $t"
+      in_list "$OUTSTANDING" "$t" || OUTSTANDING="$OUTSTANDING $t"
       say "TOKEN $label still answers a read after its revocation was tried ($(evidence)): it may stay valid until its expires_at; the exit clean-up tries once more"
     fi
   done
@@ -4152,7 +4213,7 @@ probe_finish() {
   probe_read_back
   for e in $ISSUED; do
     t="${e#*=}"
-    if [[ " $PROBE_CONFIRMED " == *" $t "* ]]; then
+    if in_list "$PROBE_CONFIRMED" "$t"; then
       yes="$yes ${e%%=*}"
     else
       no="$no ${e%%=*}"

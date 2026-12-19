@@ -3605,6 +3605,130 @@ whole_tokens_only() {
   : >"$T_TMP/not-whole"
 }
 
+# Round 137 (owner, 2026-12-18; review round 122's C1): a token is looked up by its whole value only, compared
+# exactly: never taken for one of the run's that ends with it after an "=", or starts with it before a ":", nor
+# dropped with one that holds it. redact hides a token that holds another whole (longest first), never leaving its
+# ends around the other's mark, whatever the order of the lists.
+test_a_token_is_looked_up_by_its_whole_value_only() {
+  local x y z n
+  x="$(printf 'gh%s_' s)abc" y="$(printf 'gh%s_' s)abc:def" z="$(printf 'gh%s_' s)pre=$x"
+  load
+  end_stand_in_run
+  TOKEN="" HELD_KEPT="" CONFIRMED_TOKENS="" REVOKED_TOKENS="" REDACT_ONLY="" JWT=""
+  OUTSTANDING=" $x" ISSUED=" token1=$z"
+  settle_register
+  assert_eq "$ISSUED" " token1=$z unnamed=$x" "settle_register: a token taken as named by one that ends with it"
+  ISSUED=" a=$x b=$y" UNCONFIRMABLE=" $y:unknown"
+  assert_eq "$(settle_list)" "a=$x" "settle_list: a token taken as unconfirmable by one that starts with it"
+  assert_eq "$(kind_of "$x")" "" "kind_of: a token given the kind of one that starts with it"
+  assert_eq "$(kind_of "$y")" unknown "kind_of"
+  OUTSTANDING=" $x $y $z"
+  outstanding_drop "$x"
+  # shellcheck disable=SC2086 # the list's words
+  assert_eq "$(printf '%s ' $OUTSTANDING)" "$y $z " "outstanding_drop"
+  n="$(printf 'gh%s_N' s)${x}suf"
+  OUTSTANDING=" $x $n"
+  assert_eq "$(redact "a $n b $x c")" "a [REDACTED] b [REDACTED] c" "redact, the shorter token first in the list"
+  OUTSTANDING=" $n $x"
+  assert_eq "$(redact "a $n b $x c")" "a [REDACTED] b [REDACTED] c" "redact, the longer token first in the list"
+}
+
+# Round 137 (owner, 2026-12-18; review round 122's SEC-1, C1): a token request's answer is read before anything is
+# redacted from it, through the real jwt_call and a stand-in curl, in a stopped run with the real clean-up, whose
+# tokens 1-3 are as always and token 4 holds token 5 after an "=". A token that holds one of the run's is recovered
+# whole (whole and clean, accepted); one inside one of the run's, or that one of the run's holds after an "=", is a
+# token of its own; each is recovered once, and one that is the run's already never again; each is revoked by its
+# exact value, never a piece of it. The request stays possibly issued, its expiry unknown, after their revocations
+# succeed; with a stop while it is out too, through the clean-up. Nothing is recovered from what can't be read. No
+# token reaches the output, a request's arguments or a file in the run's folder.
+test_a_token_answer_is_read_before_anything_is_redacted_from_it() {
+  local case name rc stop body want t1 t2 t3 t5 x n r whole list err wait after tok k i last child shown=no
+  t1="$(cleanup_token 1)" t2="$(cleanup_token 2)" t3="$(cleanup_token 3)" t5="$(cleanup_token 5)"
+  x="$(printf 'gh%s_X=' s)$t5" n="$(printf 'gh%s_N' s)$t1" r="${t3:0:25}"
+  list='{"token":"<n>"} {"token":"<r>"} {"token":"<n>"} {"token":"<t2>"} {"token":"<t5>"}'
+  child=$(((RANDOM % 900 + 100) * 100)) # as above
+  for case in "a whole, clean answer whose token holds one of the run's|0|no|<whole>|accepted" \
+    "a failed transfer: a token holding one of the run's, one inside one, one twice, one of the run's, one after an =|18|no|<list>|n r t5" \
+    "the same, with a stop while the request is out|18|yes|<list>|n r t5" \
+    "a token after text that is not JSON|0|no|nan {\"token\":\"<n>\"}|none" \
+    "a token holding one of the run's, cut short|18|no|{\"token\":\"<ncut>|none"; do
+    IFS='|' read -r name rc stop body want <<<"$case"
+    child=$((child + 1))
+    short_copy
+    WORK="$T_TMP/work"
+    request_tools "$child"
+    whole="$(stub_meta 5 | jq -c --arg t "$n" --argjson p "$WANT_PERMS" --arg r "$REPO" \
+      '{token: $t, expires_at, repository_selection: "selected", permissions: $p, repositories: [{full_name: $r}]}')"
+    body="${body//<whole>/$whole}" body="${body//<list>/$list}" body="${body//<ncut>/${n:0:30}}"
+    body="${body//<n>/$n}" body="${body//<r>/$r}" body="${body//<t2>/$t2}" body="${body//<t5>/$t5}"
+    printf '%s' "$body" >"$T_TMP/curl-body"
+    err="" wait=0
+    [[ "$rc" == 0 ]] || err="stand-in transfer error"
+    [[ "$stop" == no ]] || wait=1
+    cat >"$T_TMP/bin/curl" <<EOF
+#!/bin/bash
+printf '%s curl %s\n' "\$(date +%s)" "\$*" >>"$T_TMP/tools"
+/bin/sleep $wait
+cat "$T_TMP/curl-body"
+printf '\nFRG26-ERR %s\nHTTP 201' "$err"
+exit $rc
+EOF
+    chmod +x "$T_TMP/bin/curl"
+    after='mint_token; echo "NEXT TEST ACTION"'
+    # shellcheck disable=SC2016 # run inside the stopped run: $PPID there is the run itself
+    [[ "$stop" == no ]] || after='/bin/sh -c "/bin/sleep 0.3; kill -TERM \$PPID" & '"$after"
+    # shellcheck disable=SC2016 # run inside the stopped run
+    stopped_run_cleanup 0 "INSTALLATION_ID=77; : >\$WORK/jwt.hdr" 'OUTSTANDING="$OUTSTANDING $x"; ISSUED="$ISSUED token4=$x"
+ISSUED_META="${ISSUED_META}token4 $(stub_meta 4)
+"; MINTED=4; '"$after"
+    last="$(printf '%s\n' "$OUT" | tail -n 1)"
+    assert_eq "$(grep -c ' curl ' "$T_TMP/tools")" 1 "$name: token requests"
+    for tok in "$t1" "$t2" "$t3" "$t5" "$x" "$n" "$r"; do
+      assert_not_contains "$OUT" "$tok" "$name: a token in the output"
+      assert_eq "$(grep -cF -- "$tok" "$T_TMP/tools")" 0 "$name: a token in a request's arguments"
+      assert_eq "$(grep -rlF -- "$tok" "$WORK" | grep -c .)" 0 "$name: a token in a file in the run's folder"
+    done
+    assert_not_contains "$OUT" "$(printf 'gh%s_N' s)" "$name: a piece of a token in the output"
+    assert_not_contains "$OUT" '"token"' "$name: the answer in the output"
+    if [[ "$want" == accepted ]]; then
+      assert_contains "$OUT" "NEXT TEST ACTION" "$name"
+      assert_not_contains "$OUT" "never received" "$name"
+      assert_eq "$last" "CLEANUP DONE: tokens confirmed revoked (HTTP 401): token1 token2 token3 token4 token5; NOT confirmed: none; nothing left undone" "$name"
+      grep -qxF -- "$n" "$T_TMP/revoked" || _t_fail "$name: its token's revocation"
+    else
+      [[ "$stop" == no ]] || assert_exit 143 "$RC" "$name: the run's status"
+      assert_not_contains "$OUT" "NEXT TEST ACTION" "$name: a test action after it"
+      assert_contains "$OUT" "TOKEN token5 possibly issued, never received" "$name"
+      assert_contains "$OUT" "its expiry is unknown" "$name"
+      assert_contains "$last" "possibly issued, never received: token5" "$name"
+      assert_not_contains "$last" "never received: token5-" "$name: a recovered token called never received"
+      i=0
+      set -- -e "$t1" -e "$t2" -e "$t3" -e "$x"
+      for k in $want; do
+        case "$k" in n) tok="$n" ;; r) tok="$r" ;; t5) tok="$t5" ;; *) continue ;; esac
+        i=$((i + 1))
+        grep -qxF -- "$tok" "$T_TMP/revoked" || _t_fail "$name: recovered token $k's revocation"
+        assert_contains "$last" "token5-$i (expiry unknown, revocation not confirmed)" "$name: recovered token $k"
+        set -- "$@" -e "$tok"
+      done
+      assert_not_contains "$last" "token5-$((i + 1))" "$name: more tokens registered than recovered"
+      assert_eq "$(grep -vxF "$@" "$T_TMP/revoked" | grep -c .)" 0 "$name: a revocation with what is no token of the run's"
+    fi
+    if [[ $_T_CUR_FAILED -ne 0 && $shown == no ]]; then shown_out "$name"; shown=yes; fi
+  done
+}
+
+# Round 137 (owner, 2026-12-18): a run is never traced, whatever SHELLOPTS says (the handoffs' bash -p ignores it):
+# tracing is turned off before anything else the script does.
+test_a_run_is_never_traced() {
+  local out rc=0
+  out="$(/usr/bin/env -i PATH=/usr/bin:/bin HOME="$T_TMP" SHELLOPTS=xtrace /bin/bash "$GT" no-such-command 2>&1)" || rc=$?
+  assert_exit 2 "$rc" "an unknown command"
+  assert_contains "$out" "usage: github-throwaway.sh" "the usage line"
+  assert_eq "$(printf '%s\n' "$out" | grep -c '^+')" 1 "lines traced"
+  assert_contains "$out" "+ set +o xtrace" "tracing turned off first"
+}
+
 # Round 135 (owner, 2026-12-18; review round 120's C1, C2): A9's and E1's own token requests, attempt and control
 # alike, stop the step when the answer did not end whole and cleanly, before any further test action or token
 # request. A token in it (a failed transfer's answer, two JSON values, text after it, JSON jq alone takes) is
