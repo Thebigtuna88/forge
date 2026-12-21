@@ -180,19 +180,58 @@ die() {
   exit 2
 }
 
+# Round 138: what redact gives in place of a text it could not hide every token in.
+readonly REDACT_WITHHELD='[WITHHELD: redaction failed]'
 redact() { # <text> — no token or JWT ever reaches the screen or a log
-  local s="$1" t n=0 next
-  # Round 137 (owner; review round 122's SEC-1): longest first, so a token that holds another is hidden whole,
-  # never left showing around the other's mark.
-  for t in $TOKEN $REVOKED_TOKENS $OUTSTANDING $REDACT_ONLY $JWT; do [[ ${#t} -le $n ]] || n=${#t}; done
-  while [[ $n -gt 0 ]]; do
-    next=0
-    for t in $TOKEN $REVOKED_TOKENS $OUTSTANDING $REDACT_ONLY $JWT; do
-      if [[ ${#t} -eq $n ]]; then s="${s//"$t"/[REDACTED]}"; elif [[ ${#t} -lt $n && ${#t} -gt $next ]]; then next=${#t}; fi
+  # Round 138 (owner, 2026-12-20; review round 123's C1 = SEC-1): every place each token is in the original text is
+  # found first, literally (a quoted value in a parameter expansion, never a pattern), its own overlapping places too,
+  # and the text is never changed while they are found: ends[i] is the furthest end of a token found at i. The places
+  # that overlap are then merged and the text written once, each merged place as one [REDACTED]: tokens that only
+  # overlap, or a chain of them, leave no piece of any. The lists are split with file patterns off, so no token is
+  # read as one. This shell's own words only: the text and the tokens never reach another program, a file or a pipe.
+  # If a token can still be found in the result, none of the text is given: a fixed note, and status 1.
+  # Bytes, not characters (LC_ALL=C, this function's only), so every place is exact and the search quick: a token
+  # not in the text is skipped, and the next place of one is looked for in a window of w bytes from at, never the
+  # whole rest of the text; a window with none moves on by w - (the token's length - 1), so no place is passed over.
+  local s="$1" t at w win pre i end e=-1 st=0 pos=0 out="" globs="" failed="" IFS=$' \t\n' LC_ALL=C
+  local -a ends=()
+  [[ $- == *f* ]] || { globs=on; set -f; }
+  for t in $TOKEN $REVOKED_TOKENS $OUTSTANDING $REDACT_ONLY $JWT; do
+    [[ "$s" == *"$t"* ]] || continue
+    w=4096
+    [[ ${#t} -le 2048 ]] || w=$((2 * ${#t}))
+    at=0
+    while [[ $((at + ${#t})) -le ${#s} ]]; do
+      win="${s:at:w}"
+      pre="${win/"$t"*/}"
+      if [[ "$pre" == "$win" ]]; then
+        at=$((at + w - ${#t} + 1))
+        continue
+      fi
+      i=$((at + ${#pre})) end=$((at + ${#pre} + ${#t}))
+      [[ ${ends[i]:-0} -ge $end ]] || ends[i]=$end
+      at=$((i + 1))
     done
-    n=$next
   done
-  printf '%s' "$s"
+  for i in "${!ends[@]}"; do
+    if [[ $e -ge 0 && $i -lt $e ]]; then
+      [[ ${ends[i]} -le $e ]] || e=${ends[i]}
+    else
+      [[ $e -lt 0 ]] || out="$out${s:pos:st-pos}[REDACTED]" pos=$e
+      st=$i e=${ends[i]}
+    fi
+  done
+  [[ $e -lt 0 ]] || out="$out${s:pos:st-pos}[REDACTED]" pos=$e
+  out="$out${s:pos}"
+  for t in $TOKEN $REVOKED_TOKENS $OUTSTANDING $REDACT_ONLY $JWT; do
+    if [[ "$out" == *"$t"* ]]; then failed=yes; fi
+  done
+  [[ -z "$globs" ]] || set +f
+  if [[ -n "$failed" ]]; then
+    printf '%s' "$REDACT_WITHHELD"
+    return 1
+  fi
+  printf '%s' "$out"
 }
 
 # Round 137 (owner, 2026-12-18; review round 122's C1): a token is looked up by its whole value only, compared
@@ -1831,7 +1870,10 @@ owner_uid() {
 try_fail() { TRY_WHAT="$1" TRY_WHY="$2"; return 1; } # <category> <words>
 http_code() { if [[ "${1:-}" =~ ^[1-5][0-9][0-9]$ ]]; then printf '%s' "$1"; else printf none; fi; }
 # A token request is called refused only as suspend-check calls a refusal: 401, 403 or 404, not a rate limit.
-token_refusal() { [[ "${1:-}" =~ ^(401|403|404)$ ]] && ! printf '%s' "$2" | grep -Ei 'rate limit|abuse detection' >/dev/null; }
+# Round 138 (owner): never from an answer redact withheld, whose words, a rate limit's too, can't be read.
+token_refusal() { # <HTTP status> <the answer, redacted>
+  [[ "${1:-}" =~ ^(401|403|404)$ && "${2:-}" != *"$REDACT_WITHHELD"* ]] && ! printf '%s' "${2:-}" | grep -Ei 'rate limit|abuse detection' >/dev/null
+}
 
 # Round 132 (owner, 2026-12-17; option-b-proposal.md approach 1): load_app's checks in a try form, which
 # returns 1 with TRY_WHY (what failed, in the words the step stopped with) instead of stopping the step, so
@@ -2051,9 +2093,12 @@ exit 0;
 # if curl fails to stop and app_curl's backstop ends it (an accepted limit for stage 1 commands only,
 # not the production broker: owner, 2026-11-18, round 76). A token in a whole answer is registered
 # (TOKEN, OUTSTANDING, MINTED, ISSUED, ISSUED_META) before the signal is acted on, so the clean-up
-# tries its revocation and checks it; one in a lost or cut answer can't be, and is reported. A token
-# is taken from the answer whatever happened to the transfer (round 56, C1), a whole quoted value
-# only, never a cut one. An answer without one that isn't a clear refusal (a 4xx, whole and cleanly transferred,
+# tries its revocation and checks it. A token is taken from the answer whatever happened to the transfer
+# (round 56, C1), a whole string value only, never a cut one: from a lost or cut answer too, every whole token in
+# what did arrive is recovered and registered (round 136). Only one that never arrived whole, lost or cut short,
+# can't be: the request is then reported as possibly issued, never received (below). Round 138 (owner, 2026-12-20;
+# review round 123's C2): this wording replaces round 56's, which said a token in a lost or cut answer can't be
+# registered. An answer without one that isn't a clear refusal (a 4xx, whole and cleanly transferred,
 # round 134) - a timeout, a broken
 # transfer, a 5xx, a 2xx without a readable token (round 57, C2) - may mean a token this run never
 # received: it goes to UNRECEIVED for the clean-up's report (round 56, SEC-1). Never dies once the
@@ -5555,7 +5600,8 @@ cmd_suspend_check() {
     obs=allowed
     revoke_token || true
   elif [[ "$LAST_HTTP" =~ ^2 ]]; then obs=allowed
-  elif [[ "$LAST_HTTP" =~ ^(401|403|404)$ ]] && ! printf '%s' "$REQ_ANSWER" | grep -Ei 'rate limit|abuse detection' >/dev/null; then obs=refused
+  # Round 138 (owner): through token_refusal, so never from an answer redact withheld.
+  elif token_refusal "$LAST_HTTP" "$REQ_ANSWER"; then obs=refused
   fi
   state_set E1 "$obs HTTP-${LAST_HTTP:-none}" || die "can't store this step's observation in $STATE: run it again"
   use_held suspend

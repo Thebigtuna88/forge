@@ -3633,6 +3633,97 @@ test_a_token_is_looked_up_by_its_whole_value_only() {
   assert_eq "$(redact "a $n b $x c")" "a [REDACTED] b [REDACTED] c" "redact, the longer token first in the list"
 }
 
+# Round 138 (owner, 2026-12-20; review round 123's C1 = SEC-1): redact finds every place each token is, literally,
+# in the original text, merges the places that overlap, then writes the text once: two tokens that only overlap, or
+# a chain of them, leave no piece of either, whatever the order of the lists. A token is never read as a pattern,
+# nor as a file pattern when its list is split. The same token twice, one inside another, one found again and again
+# (overlapping itself too), and tokens beside punctuation.
+test_redact_hides_overlapping_tokens_in_one_pass() {
+  local t x y
+  load
+  end_stand_in_run
+  cd "$T_TMP" || return 1
+  : >abfile
+  check() { # <the run's tokens, as OUTSTANDING> <text> <expected> <what>
+    TOKEN="" REVOKED_TOKENS="" REDACT_ONLY="" JWT="" OUTSTANDING="$1"
+    assert_eq "$(redact "$2")" "$3" "redact, $4"
+  }
+  check " abc bcd" "x abcd y" "x [REDACTED] y" "two tokens that only overlap"
+  check " bcd abc" "x abcd y" "x [REDACTED] y" "two tokens that only overlap, the other order"
+  check " abcXYZ XYZdef" "<abcXYZdef>" "<[REDACTED]>" "two longer tokens that only overlap"
+  check " XYZdef abcXYZ" "<abcXYZdef>" "<[REDACTED]>" "two longer tokens that only overlap, the other order"
+  check " abcd cdef efgh" "abcdefgh!" "[REDACTED]!" "a chain of three"
+  check " efgh cdef abcd" "abcdefgh!" "[REDACTED]!" "a chain of three, the last first"
+  check " cdef efgh abcd" "abcdefgh!" "[REDACTED]!" "a chain of three, the middle first"
+  check " abc abc" "k abc k" "k [REDACTED] k" "the same token twice"
+  check " abc xabcx" "xabcx abc" "[REDACTED] [REDACTED]" "a token inside another"
+  check " xabcx abc" "xabcx abc" "[REDACTED] [REDACTED]" "a token inside another, the longer first"
+  check " abc" "abc abc abcabc" "[REDACTED] [REDACTED] [REDACTED][REDACTED]" "a token again and again"
+  check " aa" "aaa" "[REDACTED]" "a token overlapping itself"
+  check " a.c" "abc a.c (a.c), a.c." "abc [REDACTED] ([REDACTED]), [REDACTED]." "a dot, never any character"
+  check " a?c" "abc a?c" "abc [REDACTED]" "a question mark, never any character"
+  check " ab*" "abfile ab*" "abfile [REDACTED]" "a star, never any text nor a file's name"
+  check " abc" "" "" "no text"
+  check " abc" "nothing here" "nothing here" "no token in it"
+  t="$(new_token)"
+  check " $t" "($t), '$t'." "([REDACTED]), '[REDACTED]'." "a token in brackets and quotes"
+  # Its search looks in windows of 4096 bytes, or twice a longer token's length.
+  x="$(printf 'x%.0s' $(seq 1 4093))"
+  check " abcdefgh" "${x}abcdefgh${x}abcdefgh!" "${x}[REDACTED]${x}[REDACTED]!" "a token across the search's windows"
+  y="$(printf 'y%.0s' $(seq 1 3000))"
+  check " ${y}A A${y}" "<${y}A${y}>" "<[REDACTED]>" "two long tokens that only overlap"
+  check " é" "café é" "caf[REDACTED] [REDACTED]" "a token of more than one byte"
+  TOKEN="abc" REDACT_ONLY=" bcd" JWT="" REVOKED_TOKENS="" OUTSTANDING=""
+  assert_eq "$(redact "abcd")" "[REDACTED]" "redact, two tokens that only overlap, from two lists"
+  TOKEN="" REDACT_ONLY="" JWT="" REVOKED_TOKENS="" OUTSTANDING=" abc bcd"
+  assert_eq "$(say "abcd")" "[REDACTED]" "say"
+  assert_eq "$( (die "abcd") 2>&1)" "github-throwaway: [REDACTED]" "die"
+}
+
+# Round 138 (owner): redact runs in the run's own shell only: no other program, so the text and the tokens never
+# reach another program's arguments or input, a file, or a pipe; with no PATH at all it works the same.
+test_redact_runs_in_the_runs_own_shell_only() {
+  local f before out
+  load
+  end_stand_in_run
+  f="$(declare -f redact)"
+  # Its "or" (||) and its arithmetic ($(( ))) aside, which run nothing.
+  f="${f//||/}" f="${f//\$((/}"
+  # shellcheck disable=SC2016 # the function's own text
+  assert_not_contains "$f" '$(' "redact runs a command"
+  assert_not_contains "$f" '`' "redact runs a command"
+  assert_not_contains "$f" '|' "redact pipes"
+  assert_not_contains "$f" '<' "redact reads a file or a here-string"
+  assert_not_contains "$f" '>' "redact writes a file"
+  before="$(ls -A "$T_TMP")"
+  TOKEN="" REVOKED_TOKENS="" REDACT_ONLY="" JWT="" OUTSTANDING=" abc bcd"
+  # shellcheck disable=SC2123,SC2030 # no PATH, in this substitution only
+  out="$(PATH="$T_TMP/none"; redact "x abcd y")"
+  assert_eq "$out" "x [REDACTED] y" "redact with no PATH"
+  assert_eq "$(ls -A "$T_TMP")" "$before" "files redact left"
+}
+
+# Round 138 (owner): if a token could still be found in what redact would give (here, a copy whose finding is
+# switched off), it gives none of the text, only a fixed note, and fails: say and die then show the note, never the
+# token.
+test_redact_withholds_what_it_cannot_hide() {
+  local out rc
+  # shellcheck disable=SC2016 # the script's own text
+  short_copy -e 's/ || ends\[i\]=\$end$/ || :/'
+  assert_contains "$(declare -f redact)" "WITHHELD" "the copy's redact"
+  # shellcheck disable=SC2016 # the script's own text
+  assert_not_contains "$(declare -f redact)" 'ends[i]=$end' "the copy's finding switched off"
+  TOKEN="" REVOKED_TOKENS="" REDACT_ONLY="" JWT="" OUTSTANDING=" abc bcd"
+  rc=0
+  out="$(redact "x abcd y")" || rc=$?
+  assert_eq "$out" "[WITHHELD: redaction failed]" "redact, a token it could not hide"
+  assert_exit 1 "$rc" "redact, a token it could not hide"
+  out="$(say "x abcd y")"
+  assert_eq "$out" "[WITHHELD: redaction failed]" "say, a token redact could not hide"
+  out="$( (die "x abcd y") 2>&1)"
+  assert_eq "$out" "github-throwaway: [WITHHELD: redaction failed]" "die, a token redact could not hide"
+}
+
 # Round 137 (owner, 2026-12-18; review round 122's SEC-1, C1): a token request's answer is read before anything is
 # redacted from it, through the real jwt_call and a stand-in curl, in a stopped run with the real clean-up, whose
 # tokens 1-3 are as always and token 4 holds token 5 after an "=". A token that holds one of the run's is recovered
@@ -3978,6 +4069,32 @@ test_suspend_check_does_not_count_a_rate_limit_as_a_refusal() {
   app_gh() { echo "gh: Bad credentials (HTTP 401)" >&2; return 1; }
   cmd_suspend_check >/dev/null 2>&1
   assert_eq "$(state_get E1)" "inconclusive HTTP-403"
+}
+
+# Round 138 (owner): an answer redact withholds hides all its words, a rate limit's too: it never counts as a refusal,
+# neither for E1's verdict nor a token request's failure category (token_refusal). A redact that withholds the answer.
+test_a_withheld_answer_is_never_taken_for_a_refusal() {
+  held_stubs
+  redact() {
+    if [[ "$1" == *"rate limit"* ]]; then printf '%s' '[WITHHELD: redaction failed]'; return 1; fi
+    printf '%s' "$1"
+  }
+  if token_refusal 403 "$(redact "API rate limit exceeded")"; then _t_fail "token_refusal: a withheld answer taken as a refusal"; fi
+  token_refusal 403 '{"message":"Resource not accessible by integration"}' || _t_fail "token_refusal: a refusal not taken as one"
+  make_jwt() { JWT=x; }
+  jwt_call() {
+    case "$1 $2" in
+      "GET app/installations"*) LAST_HTTP=200; LAST_OUT='[{"id":77,"account":{"login":"Thebigtuna88"},"suspended_at":"2026-11-02T00:00:00Z"}]' ;;
+      "POST app/installations/77/access_tokens") LAST_HTTP=403; LAST_OUT='{"message":"API rate limit exceeded for installation ID 77."}'; return 1 ;;
+    esac
+  }
+  printf 'HELD_SUSPEND=%s\n' "$(fake_token)" >"$HELD"
+  printf 'HELD_SUSPEND_AT=%s\n' "$(date +%s)" >>"$HELD"
+  chmod 600 "$HELD"
+  app_gh() { echo "gh: Bad credentials (HTTP 401)" >&2; return 1; }
+  local out
+  out="$(cmd_suspend_check 2>&1)"
+  assert_eq "$(state_get E1)" "inconclusive HTTP-403" "E1, a withheld answer (${out//$'\n'/ / })"
 }
 
 test_unsuspend_check_keeps_a_token_it_could_not_revoke() {
