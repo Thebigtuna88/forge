@@ -3680,39 +3680,58 @@ test_redact_hides_overlapping_tokens_in_one_pass() {
   assert_eq "$( (die "abcd") 2>&1)" "github-throwaway: [REDACTED]" "die"
 }
 
-# Round 138 (owner): redact runs in the run's own shell only: no other program, so the text and the tokens never
-# reach another program's arguments or input, a file, or a pipe; with no PATH at all it works the same.
-test_redact_runs_in_the_runs_own_shell_only() {
-  local f before out
-  load
-  end_stand_in_run
+# Round 138 (owner): redact never puts the text or the tokens in a program's arguments or a file; with no PATH at all
+# it works the same. Round 139 (owner; review round 124's SEC-1): its search is perl's, given them on its standard
+# input through a pipe, with an empty environment and two numbers as its only arguments besides its program (a
+# stand-in perl here notes what it is given, then runs the real one); no here-string (a temp file in bash 3.2) and no
+# redirection to or from a file.
+test_redact_gives_the_text_and_tokens_only_to_its_reader_s_input() {
+  local f before out tok1 tok2
+  tok1="$(printf 'gh%s_' s)tokAAA" tok2="tokAAAtokBBB"
+  cat >"$T_TMP/perl" <<EOF
+#!/bin/bash
+printf 'RUN %s\n' "\$#" >>"$T_TMP/perl-runs"
+printf '%s\n' "\$*" >>"$T_TMP/perl-args"
+/usr/bin/env >>"$T_TMP/perl-env"
+exec /usr/bin/perl "\$@"
+EOF
+  chmod +x "$T_TMP/perl"
+  short_copy -e "s#^readonly READ_PERL=\"/usr/bin/perl\" #readonly READ_PERL=\"$T_TMP/perl\" #"
+  assert_eq "$READ_PERL" "$T_TMP/perl" "the copy's perl"
   f="$(declare -f redact)"
-  # Its "or" (||) and its arithmetic ($(( ))) aside, which run nothing.
-  f="${f//||/}" f="${f//\$((/}"
-  # shellcheck disable=SC2016 # the function's own text
-  assert_not_contains "$f" '$(' "redact runs a command"
-  assert_not_contains "$f" '`' "redact runs a command"
-  assert_not_contains "$f" '|' "redact pipes"
+  # Its one redirection aside: perl's own messages, to nowhere.
+  f="${f//"2>/dev/null"/}"
   assert_not_contains "$f" '<' "redact reads a file or a here-string"
   assert_not_contains "$f" '>' "redact writes a file"
+  # shellcheck disable=SC2016 # the function's own text
+  assert_contains "$f" '/usr/bin/env -i "$READ_PERL" -e "$REDACT_PERL" "$secs" "$REDACT_MAX_PLACES"' "redact's reader"
+  : >"$T_TMP/perl-runs"
+  : >"$T_TMP/perl-args"
+  : >"$T_TMP/perl-env"
   before="$(ls -A "$T_TMP")"
-  TOKEN="" REVOKED_TOKENS="" REDACT_ONLY="" JWT="" OUTSTANDING=" abc bcd"
+  TOKEN="" REVOKED_TOKENS="" REDACT_ONLY="" JWT="" OUTSTANDING=" $tok1 $tok2"
   # shellcheck disable=SC2123,SC2030 # no PATH, in this substitution only
-  out="$(PATH="$T_TMP/none"; redact "x abcd y")"
-  assert_eq "$out" "x [REDACTED] y" "redact with no PATH"
+  out="$(PATH="$T_TMP/none"; redact "x ${tok1}tokBBB secret-text y")"
+  assert_eq "$out" "x [REDACTED] secret-text y" "redact with no PATH"
+  assert_eq "$(cat "$T_TMP/perl-runs")" "RUN 4" "perl's runs, and its arguments: -e, its program and two numbers"
+  assert_contains "$(cat "$T_TMP/perl-args")" "$REDACT_PERL 5 256" "perl's arguments: its program and two numbers"
+  for f in tokAAA tokBBB secret-text; do
+    assert_not_contains "$(cat "$T_TMP/perl-args" "$T_TMP/perl-env")" "$f" "the text or a token in perl's arguments or environment"
+  done
+  assert_not_contains "$(cat "$T_TMP/perl-env")" "HOME=" "perl's environment"
   assert_eq "$(ls -A "$T_TMP")" "$before" "files redact left"
 }
 
 # Round 138 (owner): if a token could still be found in what redact would give (here, a copy whose finding is
-# switched off), it gives none of the text, only a fixed note, and fails: say and die then show the note, never the
-# token.
+# switched off: round 139, perl's), it gives none of the text, only a fixed note, and fails: say and die then show the
+# note, never the token.
 test_redact_withholds_what_it_cannot_hide() {
   local out rc
   # shellcheck disable=SC2016 # the script's own text
-  short_copy -e 's/ || ends\[i\]=\$end$/ || :/'
+  short_copy -e 's/^  my \$p = index \$s, \$t;$/  my $p = -1;/'
   assert_contains "$(declare -f redact)" "WITHHELD" "the copy's redact"
   # shellcheck disable=SC2016 # the script's own text
-  assert_not_contains "$(declare -f redact)" 'ends[i]=$end' "the copy's finding switched off"
+  assert_not_contains "$REDACT_PERL" 'my $p = index $s, $t;' "the copy's finding switched off"
   TOKEN="" REVOKED_TOKENS="" REDACT_ONLY="" JWT="" OUTSTANDING=" abc bcd"
   rc=0
   out="$(redact "x abcd y")" || rc=$?
@@ -3722,6 +3741,89 @@ test_redact_withholds_what_it_cannot_hide() {
   assert_eq "$out" "[WITHHELD: redaction failed]" "say, a token redact could not hide"
   out="$( (die "x abcd y") 2>&1)"
   assert_eq "$out" "github-throwaway: [WITHHELD: redaction failed]" "die, a token redact could not hide"
+}
+
+# Round 139 (owner, 2026-12-21; review round 124's SEC-1): redact's work is bounded. Past any bound it gives only the
+# note, at once, and fails: a text over 1 MiB; more than 256 words on the run's token lists, or a token over 4096
+# bytes; more than 256 places where a token starts (a place found twice counts once); more search steps than its
+# limit; or its deadline passed: a token request's hold (REDACT_BY), else the clean-up's cap plus 2 s. Within every
+# bound it redacts as before. No case takes more than 2 s.
+test_redact_stays_within_its_bounds() {
+  local big i list want packed tail t now
+  load
+  end_stand_in_run
+  bounded() { # <the text expected, or withheld> <text> <what>
+    local got rc=0 s=$SECONDS
+    got="$(redact "$2")" || rc=$?
+    if [[ "$1" == withheld ]]; then
+      assert_eq "$got" "[WITHHELD: redaction failed]" "redact, $3"
+      assert_exit 1 "$rc" "redact, $3"
+    elif [[ "$got" != "$1" ]]; then
+      _t_fail "redact, $3: not the text expected (${#got} bytes, ${#1} expected, status $rc)"
+    fi
+    ((SECONDS - s <= 2)) || _t_fail "redact, $3: took $((SECONDS - s))s"
+  }
+  TOKEN="" REVOKED_TOKENS="" REDACT_ONLY="" JWT="" REDACT_BY="" CLEANUP_DEADLINE="" OUTSTANDING=" abc"
+  big=x
+  for ((i = 0; i < 20; i++)); do big="$big$big"; done
+  bounded "$big" "$big" "1 MiB, no token"
+  bounded "[REDACTED]${big:3}" "abc${big:3}" "1 MiB, a token"
+  bounded withheld "${big}x" "more than 1 MiB"
+  list=""
+  for ((i = 1; i <= 255; i++)); do list="$list w$i-"; done
+  OUTSTANDING=" abc$list"
+  bounded "[REDACTED] [REDACTED] x" "abc w7- x" "256 tokens"
+  OUTSTANDING=" abc$list w256-"
+  bounded withheld "abc w7- x" "257 tokens"
+  t="$(printf 'k%.0s' $(seq 1 4096))"
+  OUTSTANDING=" $t"
+  bounded "a [REDACTED] b" "a $t b" "a token of 4096 bytes"
+  OUTSTANDING=" ${t}k"
+  bounded withheld "a ${t}k b" "a token over 4096 bytes"
+  list="" want=""
+  for ((i = 0; i < 256; i++)); do list="${list}abc " want="${want}[REDACTED] "; done
+  OUTSTANDING=" abc"
+  bounded "$want" "$list" "256 places"
+  OUTSTANDING=" abc abc"
+  bounded "$want" "$list" "256 places, the token listed twice"
+  OUTSTANDING=" abc"
+  bounded withheld "${list}abc" "257 places"
+  packed=" qq"
+  for ((i = 0; i < 15; i++)); do packed="$packed$packed"; done
+  OUTSTANDING=" qq"
+  bounded withheld "$packed" "a short token packed 32768 times"
+  list="" tail="" want=""
+  for ((i = 1; i <= 100; i++)); do list="$list T${i}Z" tail="$tail T${i}Z" want="$want [REDACTED]"; done
+  OUTSTANDING="$list"
+  bounded "${big:0:1040000}$want" "${big:0:1040000}$tail" "100 tokens at the end of a large text"
+  now=$(date +%s)
+  OUTSTANDING=" abc"
+  REDACT_BY=$((now - 1))
+  bounded withheld "x abc" "a token request's hold passed"
+  REDACT_BY=$((now + 60))
+  bounded "x [REDACTED]" "x abc" "a token request's hold not passed"
+  REDACT_BY="" CLEANUP_DEADLINE=$((now - 3))
+  bounded withheld "x abc" "the clean-up's cap passed, and 2 s more"
+  CLEANUP_DEADLINE=$((now + 60))
+  bounded "x [REDACTED]" "x abc" "within the clean-up's cap"
+  CLEANUP_DEADLINE=""
+}
+
+# Round 139 (owner; review round 124's SEC-1): redact's search is stopped at the time left, by the kernel, even inside
+# work that would never end (here, a copy whose search loops for ever once its alarm is set): the text is withheld
+# when the token request's hold has 2 s left, at 2 s and not much later.
+test_redact_is_stopped_when_its_time_is_up() {
+  local out rc=0 s
+  # shellcheck disable=SC2016 # the script's own text
+  short_copy -e 's/^alarm \$secs;$/alarm $secs; 1 while 1;/'
+  assert_contains "$REDACT_PERL" "1 while 1;" "the copy's search that never ends"
+  TOKEN="" REVOKED_TOKENS="" REDACT_ONLY="" JWT="" CLEANUP_DEADLINE="" OUTSTANDING=" abc"
+  REDACT_BY=$(($(date +%s) + 2))
+  s=$SECONDS
+  out="$(redact "x abc")" || rc=$?
+  assert_eq "$out" "[WITHHELD: redaction failed]" "redact, its time up"
+  assert_exit 1 "$rc" "redact, its time up"
+  ((SECONDS - s >= 1 && SECONDS - s <= 3)) || _t_fail "redact, its time up: ended after $((SECONDS - s))s, its time 2s"
 }
 
 # Round 137 (owner, 2026-12-18; review round 122's SEC-1, C1): a token request's answer is read before anything is
@@ -3805,6 +3907,133 @@ ISSUED_META="${ISSUED_META}token4 $(stub_meta 4)
       assert_not_contains "$last" "token5-$((i + 1))" "$name: more tokens registered than recovered"
       assert_eq "$(grep -vxF "$@" "$T_TMP/revoked" | grep -c .)" 0 "$name: a revocation with what is no token of the run's"
     fi
+    if [[ $_T_CUR_FAILED -ne 0 && $shown == no ]]; then shown_out "$name"; shown=yes; fi
+  done
+}
+
+# Round 139 (owner, 2026-12-21; review round 124's C1): curl's message about a token request is kept as it came, in
+# memory, until the tokens in the answer are registered; only then is it made safe, and only then cut. It is shown
+# only if it holds none of the run's tokens and nothing else shaped like a credential; else it is withheld: never a
+# piece of a token the answer brought (one holding one of the run's, two that only overlap), nor a credential the
+# answer never held. A plain message is shown as before. Through mint_token, its answer cut short (curl status 18),
+# in a stopped run with the real clean-up; the answer's three tokens recovered and revoked.
+test_curl_s_message_on_a_token_request_is_made_safe_after_registration() {
+  local case name err want n a b cred tok child shown=no
+  n="$(cleanup_token 1)XYZWPIECE7" a="$(printf 'gh%s_A' s)OVERLAPMID" b="OVERLAPMID$(printf 'B%.0s' 1 2 3)TAILPIECE8"
+  cred="$(printf 'gh%s_' s)$(printf 'C%.0s' $(seq 1 36))"
+  child=$(((RANDOM % 900 + 100) * 100)) # as above
+  for case in "a token holding one of the run's|transfer closed after <n>|withheld" \
+    "two tokens that only overlap|read <a>BBBTAILPIECE8|withheld" \
+    "a credential the answer never held|header <cred>|withheld" \
+    "a plain message|stand-in transfer error|curl: (18) stand-in transfer error"; do
+    IFS='|' read -r name err want <<<"$case"
+    err="${err//<n>/$n}" err="${err//<a>/$a}" err="${err//<cred>/$cred}"
+    child=$((child + 1))
+    short_copy
+    WORK="$T_TMP/work"
+    request_tools "$child"
+    printf '{"token":"%s"} {"token":"%s"} {"token":"%s"} x' "$n" "$a" "$b" >"$T_TMP/curl-body"
+    printf '%s' "$err" >"$T_TMP/curl-err"
+    cat >"$T_TMP/bin/curl" <<EOF
+#!/bin/bash
+printf '%s curl %s\n' "\$(date +%s)" "\$*" >>"$T_TMP/tools"
+cat "$T_TMP/curl-body"
+printf '\nFRG26-ERR %s\nHTTP 201' "\$(cat "$T_TMP/curl-err")"
+exit 18
+EOF
+    chmod +x "$T_TMP/bin/curl"
+    # shellcheck disable=SC2016 # run inside the stopped run
+    stopped_run_cleanup 0 "INSTALLATION_ID=77; : >\$WORK/jwt.hdr" 'mint_token; echo "NEXT TEST ACTION"'
+    assert_not_contains "$OUT" "NEXT TEST ACTION" "$name: a test action after it"
+    for tok in PIECE7 XYZW OVERLAPMID TAILPIECE8 "$cred"; do
+      assert_not_contains "$OUT" "$tok" "$name: a piece of a token or a credential in the output"
+    done
+    if [[ "$want" == withheld ]]; then
+      assert_contains "$OUT" "HTTP 201, [WITHHELD: redaction failed])" "$name: curl's message"
+    else
+      assert_contains "$OUT" "HTTP 201, $want)" "$name: curl's message"
+    fi
+    for tok in "$n" "$a" "$b"; do
+      grep -qxF -- "$tok" "$T_TMP/revoked" || _t_fail "$name: a recovered token's revocation"
+    done
+    if [[ $_T_CUR_FAILED -ne 0 && $shown == no ]]; then shown_out "$name"; shown=yes; fi
+  done
+}
+
+# Round 139 (owner, 2026-12-21; review round 124's SEC-1; the owner's choice of a cap): a stop while a token request
+# is out is acted on within the hold's bound (CALL_SECS + 5 from the request's start), and the run ends within that and
+# the clean-up's cap plus a few seconds, whatever the answer holds: one short token packed again and again, thousands
+# of distinct tokens (at most 16 recovered from one answer: the first 16 registered and their revocation sent; the
+# rest never, and the report says so), or more than 1 MiB. The request stays possibly issued, never received; no test
+# action; one token request; the answer never in the output.
+test_a_stop_during_a_heavy_token_answer_stays_within_its_bound() {
+  local case name kind body i start first child last shown=no
+  child=$(((RANDOM % 900 + 100) * 100)) # as above
+  for case in "one short token packed 32768 times|packed" "5000 distinct tokens|distinct" "an answer over 1 MiB|large"; do
+    IFS='|' read -r name kind <<<"$case"
+    child=$((child + 1))
+    short_copy
+    WORK="$T_TMP/work"
+    request_tools "$child"
+    case "$kind" in
+      packed)
+        body=" qq"
+        for ((i = 0; i < 15; i++)); do body="$body$body"; done
+        body="{\"token\":\"qq\"}$body"
+        ;;
+      distinct)
+        body=""
+        for ((i = 1; i <= 5000; i++)); do body="$body{\"token\":\"q${i}x\"}"; done
+        ;;
+      large)
+        body=x
+        for ((i = 0; i < 20; i++)); do body="$body$body"; done
+        body="{\"token\":\"qq\"} \"$body\""
+        ;;
+    esac
+    printf '%s' "$body" >"$T_TMP/curl-body"
+    cat >"$T_TMP/bin/curl" <<EOF
+#!/bin/bash
+printf '%s curl %s\n' "\$(date +%s)" "\$*" >>"$T_TMP/tools"
+/bin/sleep 1
+cat "$T_TMP/curl-body"
+printf '\nFRG26-ERR stand-in transfer error\nHTTP 201'
+exit 18
+EOF
+    chmod +x "$T_TMP/bin/curl"
+    # shellcheck disable=SC2016 # run inside the stopped run: $PPID there is the run itself
+    stopped_run_cleanup 0 "INSTALLATION_ID=77; : >\$WORK/jwt.hdr" '/bin/sh -c "/bin/sleep 0.3; kill -TERM \$PPID" & mint_token; echo "NEXT TEST ACTION"'
+    last="$(printf '%s\n' "$OUT" | tail -n 1)"
+    assert_exit 143 "$RC" "$name: the run's status (137: still running after 20s)"
+    start="$(grep ' curl ' "$T_TMP/tools" | head -n 1 | cut -d' ' -f1)"
+    first="$(grep -F 'api -X DELETE installation/token' "$T_TMP/tools" | head -n 1 | cut -d' ' -f1)"
+    if [[ -z "$start" || -z "$first" ]] || ((first - start > CALL_SECS + 5)); then
+      _t_fail "$name: the clean-up's first revocation at ${first:-never}, the request at ${start:-never}: over the hold's $((CALL_SECS + 5))s"
+    fi
+    ((SECS <= CALL_SECS + 5 + CLEANUP_SECS + 3)) || _t_fail "$name: ${SECS}s, over the hold's, the clean-up's cap and a few"
+    assert_not_contains "$OUT" "NEXT TEST ACTION" "$name: a test action after the stop"
+    assert_eq "$(grep -c ' curl ' "$T_TMP/tools")" 1 "$name: token requests sent"
+    assert_contains "$last" "possibly issued, never received: token4" "$name"
+    assert_not_contains "$OUT" '"token"' "$name: the answer in the output"
+    case "$kind" in
+      packed)
+        grep -qxF qq "$T_TMP/revoked" || _t_fail "$name: the recovered token's revocation"
+        assert_contains "$last" "token4-1 " "$name: the recovered token"
+        ;;
+      distinct)
+        for ((i = 1; i <= 16; i++)); do
+          grep -qxF "q${i}x" "$T_TMP/revoked" || _t_fail "$name: recovered token q${i}x's revocation"
+        done
+        # (A revocation tried again counts once.)
+        assert_eq "$(grep '^q' "$T_TMP/revoked" | sort -u | grep -c .)" 16 "$name: recovered tokens whose revocation was sent"
+        assert_contains "$last" "token4-16 " "$name: the 16th recovered token"
+        assert_not_contains "$OUT" "token4-17" "$name: a 17th recovered token"
+        assert_contains "$OUT" "held more tokens than this run recovers from one answer (16)" "$name: the cap reported"
+        ;;
+      large)
+        assert_not_contains "$last" "token4-1" "$name: a token recovered from an answer over 1 MiB"
+        ;;
+    esac
     if [[ $_T_CUR_FAILED -ne 0 && $shown == no ]]; then shown_out "$name"; shown=yes; fi
   done
 }
@@ -6330,6 +6559,8 @@ test_the_clean_up_stays_within_its_deadline_when_calls_hang() {
   out="$(probe_finish 0)"
   (($(date +%s) - start <= 6)) || _t_fail "the clean-up ran $(($(date +%s) - start))s past a 3s budget"
   assert_contains "$out" "NOT confirmed: whole full"
+  # Round 139: the lines after calls cut off at the cap are said within redaction's time past it.
+  assert_not_contains "$out" "WITHHELD" "a line withheld after the cap"
   assert_eq "$(call_secs)" 0 "no time left after the deadline"
   CLEANUP_DEADLINE=$(($(date +%s) + 5))
   out="$(call_secs)"
@@ -6357,7 +6588,8 @@ test_the_clean_up_names_what_its_time_cap_left_out() {
   PROBE_CONFIRMED=" $(printf 'gh%s_tokA' s)"
   PROBE_MADE=" issue:7"
   PROBE_END="done"
-  CLEANUP_DEADLINE=1
+  # The cap reached now: its lines are said within redaction's time past it (REDACT_GRACE).
+  CLEANUP_DEADLINE="$(date +%s)"
   local out
   out="$(probe_finish 0; echo "rc=$PROBE_RC"; echo "$PROBE_SUMMARY")"
   assert_contains "$out" "TOKEN full not checked: the clean-up's time cap (${CLEANUP_SECS}s) was reached"
@@ -6366,6 +6598,19 @@ test_the_clean_up_names_what_its_time_cap_left_out() {
   assert_contains "$out" "rc=1"
   assert_contains "$out" "NOT confirmed: full"
   assert_not_contains "$(cat "$T_TMP/calls")" "DELETE" "a revocation after the cap"
+  end_stand_in_run
+  # Round 139: past that time, each line is withheld whole, never said unredacted, and the run still fails.
+  probe_stubs
+  ISSUED=" whole=$(printf 'gh%s_tokA' s) full=$(printf 'gh%s_tokB' s)"
+  PROBE_CONFIRMED=" $(printf 'gh%s_tokA' s)"
+  PROBE_MADE=" issue:7"
+  PROBE_END="done"
+  CLEANUP_DEADLINE=1
+  out="$(probe_finish 0; echo "rc=$PROBE_RC")"
+  assert_contains "$out" "[WITHHELD: redaction failed]"
+  assert_not_contains "$out" "not checked" "a line said past redaction's time"
+  assert_not_contains "$out" "gh$(printf s)_tok" "a token said"
+  assert_contains "$out" "rc=1"
   end_stand_in_run
 }
 
@@ -6416,7 +6661,7 @@ test_a_read_back_left_out_by_the_time_cap_is_a_problem() {
   PROBE_REVOKED=1 MINTED=1
   PROBE_MADE=" issue:42"
   PROBE_END="done"
-  CLEANUP_DEADLINE=1
+  CLEANUP_DEADLINE="$(date +%s)"
   local out
   out="$(probe_finish 0; echo "rc=$PROBE_RC"; echo "$PROBE_SUMMARY")"
   assert_contains "$out" "KEPT issue 42: not read back"
