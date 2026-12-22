@@ -6,20 +6,26 @@
   registration respect the request's final deadline; reading and redaction still do.
 - **Owner's choice:** "Always finish, size-bound (Recommended)", from: always finishing, bounded by size; stopping
   registration at the deadline (the rest reported unknown, never revoked); or a written proposal first.
+- **Correction (2026-12-22, review round 128's C1 = SEC-1):** the option, as asked, said both that every token handed
+  back is "never dropped" and that at most 16 of at most 65 are registered. Those disagree. The code always followed
+  the cap (docs/decisions/2026-12-21-frg26-token-recovery-cap.md), and the owner chose to keep it and correct this
+  note's wording ("Keep cap, fix wording (Recommended)"). No token past the cap is registered, revoked or checked.
 
 ## Why
 
 Round 140 reads a token request's answer, and then a token's details, within one deadline from the request's start
-(CALL_SECS + 3), and redaction ends by the hold (CALL_SECS + 5) or withholds. Between them, every whole token the
-answer's reader handed back is registered, so the clean-up revokes and checks it. Stopping that at a clock would
-leave a token the run holds unregistered: never revoked, working until it expires. A token held and never revoked is
-the worse outcome than a short delay to a held stop.
+(CALL_SECS + 3), and redaction ends by the hold (CALL_SECS + 5) or withholds. Between them, the whole tokens the
+answer's reader handed back are registered, up to the cap of 16, so the clean-up revokes and checks them. Stopping
+that at a clock would leave a token the run holds, and could register, unregistered: never revoked, working until it
+expires. A token held and never revoked is the worse outcome than a short delay to a held stop.
 
 ## The limit
 
-`tests/permissions/github-throwaway.sh`, request_token: registration is never cut short. It is bounded by size only:
-token_answer lists at most TOKEN_ANSWER_MAX (65) tokens, each at most 4096 bytes, and at most RECOVER_MAX (16) are
-registered (the cap, docs/decisions/2026-12-21-frg26-token-recovery-cap.md). No time bound is claimed for it.
+`tests/permissions/github-throwaway.sh`, request_token: registration is never cut short by the clock. It is bounded by
+size only: token_answer lists at most TOKEN_ANSWER_MAX (65) tokens, each at most 4096 bytes, and at most RECOVER_MAX
+(16) are registered (the cap, docs/decisions/2026-12-21-frg26-token-recovery-cap.md). Any token past the cap is not
+registered, revoked or checked: the request is in CAPPED_FROM, stays possibly issued, its answer is withheld, and the
+clean-up's report says so (as that decision accepted). No time bound is claimed for registration.
 
 Measured on the owner's Mac (work/FRG-26-permissions-isolation/evidence/342): an answer of 65 distinct tokens of
 4000+ bytes each, the run's lists already holding 100 tokens of 4096 bytes: the whole request_token (reading,

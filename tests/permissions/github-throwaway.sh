@@ -2296,9 +2296,12 @@ request_token() { # <request json>
   # own clock (redact's): the answer and then a token's details are read by read_by (CALL_SECS + ANSWER_READ_SECS),
   # each given only what is left of it, none with less than a second left; registration (at most RECOVER_MAX tokens,
   # from at most TOKEN_ANSWER_MAX listed) and redaction (by REDACT_BY, or withheld) take the 2 s after. Registration is
-  # never cut short: a token handed back is registered whatever the time. Round 142 (owner, 2026-12-22; review round
-  # 127's C4; docs/decisions/2026-12-22-frg26-registration-size-bound.md): an accepted limit for stage 1 only, bounded by
-  # size (those counts, each token at most 4096 bytes), not a clock: no time bound is claimed for it.
+  # never cut short by the clock: the first RECOVER_MAX tokens handed back that are not the run's already are
+  # registered whatever the time; any past the cap are not (round 139's cap: never registered, revoked or checked; the
+  # request in CAPPED_FROM, the report says so). Round 142 (owner, 2026-12-22; review round 127's C4, the wording
+  # corrected after review round 128's C1 = SEC-1; docs/decisions/2026-12-22-frg26-registration-size-bound.md): an
+  # accepted limit for stage 1 only, bounded by size (those counts, each token at most 4096 bytes), not a clock: no
+  # time bound is claimed for it.
   local REDACT_BY
   start=$((CLOCK0 + SECONDS))
   REDACT_BY=$((start + CALL_SECS + 5))
