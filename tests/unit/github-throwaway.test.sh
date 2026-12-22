@@ -3753,6 +3753,45 @@ reader_stopped_case() { # <name> <sed expression for the copy's reader> [stand-i
   if [[ $_T_CUR_FAILED -ne 0 && $shown == no ]]; then shown_out "$name"; shown=yes; fi
 }
 
+# Round 141 (owner, 2026-12-22; review round 126's C1 = SEC-3): a reader that ends without its END line for any reason,
+# here a copy's that fails (exit 2: under 128, no signal) before its scan, leaves the answer unread: its text withheld,
+# never redacted of only the tokens the run knows; the request possibly issued, and its report saying the answer was
+# not read to its end. The answer a whole 403 holding a token the run never registered.
+test_a_reader_that_fails_before_any_token_has_its_answer_withheld() {
+  local tok out
+  tok="$(cleanup_token 7)"
+  # shellcheck disable=SC2016 # perl's own text
+  cleanup_stubs -e 's/^pos(\$buf) = 0;$/exit 2; pos($buf) = 0;/'
+  assert_contains "$TOKEN_ANSWER" "exit 2; pos" "the copy's reader"
+  printf '{"message":"Forbidden","x":"%s"}' "$tok" >"$T_TMP/answer-body"
+  jwt_call() { LAST_HTTP=403 JWT_RC=0 JWT_ERR="" LAST_OUT="$(cat "$T_TMP/answer-body")"; return 1; }
+  out="$(MINT_LABEL=P1; request_token '{"permissions":{"metadata":"read"}}'
+    printf 'answer=[%s] unreceived=%s cut=[%s]\n' "$REQ_ANSWER" "$REQ_UNRECEIVED" "$CUT_FROM"
+    report_unreceived 2>&1)"
+  assert_not_contains "$out" "$tok" "the unregistered token printed"
+  assert_contains "$out" "answer=[$REDACT_WITHHELD]" "the answer withheld"
+  assert_contains "$out" "unreceived=yes cut=[ P1]" "the request possibly issued, its answer not read to its end"
+  assert_contains "$out" "Its answer was not read to its end (its time ran out, a stop came first, or its reader failed)"
+}
+
+# Round 141 (owner, 2026-12-22; review round 126's SEC-1): a clear refusal (a whole 4xx, no token field) is described
+# by its checked status and a fixed phrase only: GitHub's words are never shown, since redaction knows only the run's
+# own credentials. The real jwt_call, with a stand-in curl.
+test_a_token_request_s_refusal_never_shows_github_s_words() {
+  local code out rc
+  for code in 403 422; do
+    mint_with_curl '{"message":"Forbidden password=abc123","detail":"sk_pw9 Plain words"}' "" "$code" 0
+    rc=0
+    out="$(MINT_LABEL=P1; mint '{"permissions":{"metadata":"read"}}' narrowed '{"metadata":"read"}' 2>&1)" || rc=$?
+    assert_exit 2 "$rc" "$code: a refusal"
+    assert_contains "$out" "GitHub refused the token request (HTTP $code): its answer is not shown" "$code"
+    assert_not_contains "$out" "may have issued" "$code: a refusal taken as possibly issued"
+    assert_not_contains "$out" "password=abc123" "$code: GitHub's words shown"
+    assert_not_contains "$out" "sk_pw9" "$code: GitHub's words shown"
+    assert_not_contains "$out" "Plain words" "$code: GitHub's words shown"
+  done
+}
+
 # Round 137 (owner, 2026-12-18; review round 122's C1): a token is looked up by its whole value only, compared
 # exactly: never taken for one of the run's that ends with it after an "=", or starts with it before a ":", nor
 # dropped with one that holds it. redact hides a token that holds another whole (longest first), never leaving its

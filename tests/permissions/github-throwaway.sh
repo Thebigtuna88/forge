@@ -106,7 +106,7 @@ UNRECEIVED=""    # per token request with no complete answer: label, when it was
 PENDING_MINT=""  # the token request in progress, in the same form, until its answer is settled
 RECOVERED_FROM="" # per request in UNRECEIVED whose answer held tokens (round 136): its label, then theirs
 CAPPED_FROM=""    # requests whose answer held more tokens than RECOVER_MAX (round 139): their labels
-CUT_FROM=""       # requests whose answer was not read to its end in the request's time (round 140): their labels
+CUT_FROM=""       # requests whose answer was not read to its end (round 140; any cause, round 141): their labels
 REQ_META=no       # yes once a token issued as asked has its details read (round 140)
 # Round 139 (owner's choice, 2026-12-21): at most this many tokens are recovered from one answer; past them, none is
 # registered, revoked or checked, the request stays possibly issued, and the report says so (CAPPED_FROM).
@@ -2200,10 +2200,11 @@ exit 0;
 # reads it: "<whole> <token fields> <values that do not count> <token>…". Only lines that came whole are taken, each
 # token's "<token> ." (its characters checked again, at most 4096), in order, stopping at the first that is not; then
 # its END line, whose count must match. Without that END line the answer was not read to its end: "0 0 1" and the
-# tokens handed back, and ANSWER_CUT=yes when its time ran out or a signal ended it (status "none": never run, for
-# want of time; or 128 and above), or it had handed tokens back, so whatever it had not handed back is unknown.
+# tokens handed back, and ANSWER_CUT=yes whatever the cause (never run for want of time, its alarm, a stop's signal,
+# or the reader failing: round 141, owner; review round 126's C1 = SEC-3), so whatever it had not handed back is
+# unknown and the answer's text is withheld.
 ANSWER_LINE="" ANSWER_CUT=""
-answer_line() { # <token_answer's output> <its status, or none>
+answer_line() { # <token_answer's output, or nothing when it was not run>
   local out="$1" l toks="" n=0 end="" ended="" globs="" IFS=$'\n'
   local tf='^([]!#-)+->@-Z^-~]+) \.$' ef='^END ([01]) ([0-9]{1,7}) ([0-9]{1,7}) ([0-9]{1,3})$'
   ANSWER_LINE="" ANSWER_CUT=""
@@ -2228,8 +2229,7 @@ answer_line() { # <token_answer's output> <its status, or none>
     ANSWER_LINE="$end$toks"
     return 0
   fi
-  ANSWER_LINE="0 0 1$toks"
-  if [[ "$2" == none || -n "$toks" ]] || [[ "$2" =~ ^[0-9]+$ && $2 -ge 128 ]]; then ANSWER_CUT=yes; fi
+  ANSWER_LINE="0 0 1$toks" ANSWER_CUT=yes
 }
 
 # Round 140 (owner, 2026-12-21; review round 125's C1 = SEC-2): <command>, ended by the kernel at <seconds> however it
@@ -2252,9 +2252,11 @@ timed() { # <seconds> <command> [args…]
 # not the production broker: owner, 2026-11-18, round 76). A token in a whole answer is registered
 # (TOKEN, OUTSTANDING, MINTED, ISSUED, ISSUED_META) before the signal is acted on, so the clean-up
 # tries its revocation and checks it. A token is taken from the answer whatever happened to the transfer
-# (round 56, C1), a whole string value only, never a cut one: from a lost or cut answer too, every whole token in
-# what did arrive is recovered and registered (round 136). Only one that never arrived whole, lost or cut short,
-# can't be: the request is then reported as possibly issued, never received (below). Round 138 (owner, 2026-12-20;
+# (round 56, C1), a whole string value only, never a cut one: from a lost or cut answer too, whole tokens in what did
+# arrive are recovered and registered (round 136), but only up to the cap (RECOVER_MAX, round 139) and only those its
+# reader handed back by the reading deadline (round 140): round 141 (owner; review round 126's C3), never "every".
+# Any other token, and one that never arrived whole, lost or cut short, can't be: the request is then reported as
+# possibly issued, never received, and the report says what was not recovered (below). Round 138 (owner, 2026-12-20;
 # review round 123's C2): this wording replaces round 56's, which said a token in a lost or cut answer can't be
 # registered. An answer without one that isn't a clear refusal (a 4xx, whole and cleanly transferred,
 # round 134) - a timeout, a broken
@@ -2278,7 +2280,7 @@ timed() { # <seconds> <command> [args…]
 # body let go (a cleared variable: no claim that the memory it held is erased). A token is the run's already only
 # when it is one of the run's exactly (issued_has, in_list), never one that ends, starts or holds it.
 request_token() { # <request json>
-  local LC_ALL=C t meta label read i raw more="" cut="" secs rc start read_by
+  local LC_ALL=C t meta label read i raw more="" cut="" secs start read_by
   # shellcheck disable=SC2034 # read by jwt_call, which this request calls: the body as it came
   local JWT_KEEP=1
   # Round 139 (owner; review round 124's SEC-1): what redact does for this request ends by the hold's own bound, CALL_SECS
@@ -2307,12 +2309,12 @@ request_token() { # <request json>
   LAST_OUT=""
   # Through pipes, never a here-string: bash 3.2 keeps a here-string in a temp file (round 109). Round 140: within what
   # is left of read_by; with less than a second, not read at all (its tokens unknown).
-  secs=$((read_by - CLOCK0 - SECONDS)) rc=none read=""
+  secs=$((read_by - CLOCK0 - SECONDS)) read=""
   if [[ $secs -ge 1 ]]; then
-    rc=0
-    read="$(printf '%s' "$raw" | token_answer "$secs")" || rc=$?
+    # Its output kept even when it fails: the tokens it handed back before.
+    read="$(printf '%s' "$raw" | token_answer "$secs")" || true
   fi
-  answer_line "$read" "$rc"
+  answer_line "$read"
   read="$ANSWER_LINE" cut="$ANSWER_CUT"
   ANSWER_LINE=""
   # Unreadable: not whole, and a token field whose value does not count.
@@ -2424,7 +2426,9 @@ mint_try() { # <request json> <narrowed|whole> [permissions json, sorted]
     fi
     TRY_WHAT="the token request brought no token (HTTP $(http_code "$LAST_HTTP"))"
     if token_refusal "$LAST_HTTP" "$ans"; then TRY_WHAT="the token request was refused (HTTP $(http_code "$LAST_HTTP"))"; fi
-    TRY_WHY="GitHub refused the token request (HTTP $LAST_HTTP): $(printf '%s' "$ans" | tail -n 3 | tr '\n\t' '  ' | cut -c1-240)"
+    # Round 141 (owner, 2026-12-22; review round 126's SEC-1): its checked status and a fixed phrase only, never
+    # GitHub's words, which may hold a credential redaction does not know.
+    TRY_WHY="GitHub refused the token request (HTTP $(http_code "$LAST_HTTP")): its answer is not shown (it may hold a credential this run does not know)"
     return 1
   fi
   # Whatever GitHub issued is revoked if it isn't kept (round 31: the owner's run refused a real
@@ -4421,7 +4425,7 @@ report_unreceived() {
     # Round 139 (owner's choice): an answer with more tokens than the run recovers from one.
     if in_list "$CAPPED_FROM" "$label"; then capped=" Its answer held more tokens than this run recovers from one answer ($RECOVER_MAX): the rest were neither registered, revoked nor checked."; fi
     # Round 140 (owner): an answer whose reading stopped before its end: never "every token recovered".
-    if in_list "$CUT_FROM" "$label"; then capped="$capped Its answer was not read to its end within the request's time (or a stop came first): any token in it beyond those recovered here is unknown, never registered, revoked nor checked."; fi
+    if in_list "$CUT_FROM" "$label"; then capped="$capped Its answer was not read to its end (its time ran out, a stop came first, or its reader failed): any token in it beyond those recovered here is unknown, never registered, revoked nor checked."; fi
     rec="$(printf '%s' "$RECOVERED_FROM" | awk -v l="$label" '$1 == l { $1 = ""; sub(/^ /, ""); print; exit }')"
     if [[ -n "$rec" ]]; then
       say "TOKEN $label possibly issued, never received: its request's answer did not end cleanly with one whole token answer, so whether and what GitHub issued is unknown. Recovered from it and registered: $rec (revoked and checked like any, their expiry unknown).$capped GitHub may also have issued a token this run did not recover, which it can't revoke or check. If so, it carries at most: repositories $repos; permissions $perms; its expiry is unknown: GitHub gives such a token one hour from when it issues it, and this run doesn't know whether or when that was ($sent). This run does not ask for it again"
