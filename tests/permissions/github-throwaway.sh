@@ -106,6 +106,8 @@ UNRECEIVED=""    # per token request with no complete answer: label, when it was
 PENDING_MINT=""  # the token request in progress, in the same form, until its answer is settled
 RECOVERED_FROM="" # per request in UNRECEIVED whose answer held tokens (round 136): its label, then theirs
 CAPPED_FROM=""    # requests whose answer held more tokens than RECOVER_MAX (round 139): their labels
+CUT_FROM=""       # requests whose answer was not read to its end in the request's time (round 140): their labels
+REQ_META=no       # yes once a token issued as asked has its details read (round 140)
 # Round 139 (owner's choice, 2026-12-21): at most this many tokens are recovered from one answer; past them, none is
 # registered, revoked or checked, the request stays possibly issued, and the report says so (CAPPED_FROM).
 readonly RECOVER_MAX=16
@@ -194,6 +196,9 @@ readonly REDACT_WITHHELD='[WITHHELD: redaction failed]'
 # request_token), and never more than REDACT_SECS; none left, none given.
 readonly REDACT_MAX_BYTES=1048576 REDACT_MAX_TOKENS=256 REDACT_MAX_TOKEN_BYTES=4096 REDACT_MAX_PLACES=256
 readonly REDACT_GRACE=2 REDACT_SECS=5
+# Round 140 (review round 125's C3 = SEC-3): the most the lists can hold within the two bounds on tokens above, each
+# token with its space; checked by length before the lists are put together.
+readonly REDACT_MAX_LIST_BYTES=$((REDACT_MAX_TOKENS * (REDACT_MAX_TOKEN_BYTES + 1)))
 # This shell's clock with no other program: CLOCK0 + SECONDS is the time, to the second, in its subshells too. Set
 # once (a test sources the script again in the same shell).
 CLOCK0="${CLOCK0:-$(($(date +%s) - SECONDS))}"
@@ -202,54 +207,64 @@ redact() { # <text> — no token or JWT ever reaches the screen or a log
   # Round 138 (owner, 2026-12-20; review round 123's C1 = SEC-1): every place each token is in the original text is
   # found first, literally, its own overlapping places too, and the text is never changed while they are found. The
   # places that overlap are then merged and the text written once, each merged place as one [REDACTED]: tokens that
-  # only overlap, or a chain of them, leave no piece of any. The lists are split with file patterns off, so no token
-  # is read as one. If a token can still be found in the result, none of the text is given: REDACT_WITHHELD, status 1.
+  # only overlap, or a chain of them, leave no piece of any. The lists are split with no file patterns (round 140: by
+  # perl), so no token is read as one. If a token can still be found in the result, none of the text is given:
+  # REDACT_WITHHELD, status 1.
   # Round 139 (owner, 2026-12-21; review round 124's SEC-1): within the bounds above, each checked before the work it
-  # limits: the text's size, the lists and the time left before any search, a place counted before it is kept. Bash's
-  # own matching takes time growing with the square of a text full of near matches (evidence 337), and no bash search
-  # can be stopped once started, so the search is REDACT_PERL's (perl's index), run as token_answer reads an answer:
-  # an empty environment, the tokens and the text on its standard input through a pipe, never in its arguments (two
-  # numbers only) or a file. Its time is bounded by the kernel: an alarm at the time left ends it, the signal never
-  # caught, even inside one search. Its output is read whole before any of it is given; any failure, REDACT_WITHHELD.
-  local s="$1" t list="" n=0 secs=$REDACT_SECS now out="" rc=0 globs="" failed="" IFS=$' \t\n' LC_ALL=C
-  [[ ${#s} -le $REDACT_MAX_BYTES ]] || failed=yes
-  [[ $- == *f* ]] || { globs=on; set -f; }
-  for t in $TOKEN $REVOKED_TOKENS $OUTSTANDING $REDACT_ONLY $JWT; do
-    n=$((n + 1))
-    [[ $n -le $REDACT_MAX_TOKENS && ${#t} -le $REDACT_MAX_TOKEN_BYTES ]] || failed=yes
-    list="$list $t"
-  done
-  [[ -z "$globs" ]] || set +f
+  # limits, a place counted before it is kept. Bash's own matching takes time growing with the square of a text full
+  # of near matches (evidence 337), and no bash search can be stopped once started, so the search is REDACT_PERL's
+  # (perl's index), run as token_answer reads an answer: an empty environment, the tokens and the text on its standard
+  # input through a pipe, never in its arguments (four numbers only) or a file. Its time is bounded by the kernel: an
+  # alarm at the time left ends it, the signal never caught, even inside one search. Its output is read whole before
+  # any of it is given; any failure, REDACT_WITHHELD.
+  # Round 140 (owner, 2026-12-21; review round 125's C3 = SEC-3): first the time left, the text's size and the lists'
+  # sizes, each by its length alone, and none of the text or the lists touched past one of them; the lists are then put
+  # together once, as they are, and perl splits them, counting the tokens and their lengths, under its alarm.
+  local s="$1" list n secs=$REDACT_SECS now out="" rc=0 LC_ALL=C
   now=$((CLOCK0 + SECONDS))
   if [[ -n "$CLEANUP_DEADLINE" ]]; then secs=$((CLEANUP_DEADLINE + REDACT_GRACE - now)); elif [[ -n "$REDACT_BY" ]]; then secs=$((REDACT_BY - now)); fi
   [[ $secs -le $REDACT_SECS ]] || secs=$REDACT_SECS
-  [[ $secs -ge 1 ]] || failed=yes
-  if [[ -z "$failed" && -n "$list" ]]; then
-    out="$(printf '%s\n%s' "$list" "$s" | /usr/bin/env -i "$READ_PERL" -e "$REDACT_PERL" "$secs" "$REDACT_MAX_PLACES" 2>/dev/null)" || rc=$?
-    # Its output ends with a dot, so a text's own last newlines are kept: none, it did not end.
-    if [[ $rc -ne 0 || "$out" != *. ]]; then failed=yes; fi
-    out="${out%.}"
-  elif [[ -z "$failed" ]]; then
-    out="$s"
-  fi
-  if [[ -n "$failed" ]]; then
+  n=$((${#TOKEN} + ${#REVOKED_TOKENS} + ${#OUTSTANDING} + ${#REDACT_ONLY} + ${#JWT}))
+  if [[ $secs -lt 1 || ${#s} -gt $REDACT_MAX_BYTES || $n -gt $REDACT_MAX_LIST_BYTES ]]; then
     printf '%s' "$REDACT_WITHHELD"
     return 1
   fi
-  printf '%s' "$out"
+  if [[ $n -eq 0 ]]; then
+    printf '%s' "$s"
+    return 0
+  fi
+  list="$TOKEN $REVOKED_TOKENS $OUTSTANDING $REDACT_ONLY $JWT"
+  # The lists' length in bytes first (LC_ALL=C), so perl reads them whole and the text after them, whatever they hold.
+  out="$(printf '%s\n%s%s' "${#list}" "$list" "$s" | /usr/bin/env -i "$READ_PERL" -e "$REDACT_PERL" "$secs" "$REDACT_MAX_PLACES" "$REDACT_MAX_TOKENS" "$REDACT_MAX_TOKEN_BYTES" 2>/dev/null)" || rc=$?
+  list=""
+  # Its output ends with a dot, so a text's own last newlines are kept: none, it did not end.
+  if [[ $rc -ne 0 || "$out" != *. ]]; then
+    printf '%s' "$REDACT_WITHHELD"
+    return 1
+  fi
+  printf '%s' "${out%.}"
 }
 # shellcheck disable=SC2016 # perl's own $, never bash's
 readonly REDACT_PERL='
 binmode STDIN;
 binmode STDOUT;
 $SIG{ALRM} = "DEFAULT";
-my ($secs, $max) = @ARGV;
-exit 3 unless defined $secs && $secs =~ /\A[1-9][0-9]{0,3}\z/ && defined $max && $max =~ /\A[1-9][0-9]{0,4}\z/;
+my ($secs, $max, $max_tokens, $max_bytes) = @ARGV;
+for ($secs, $max, $max_tokens, $max_bytes) {
+  exit 3 unless defined && /\A[1-9][0-9]{0,4}\z/;
+}
 alarm $secs;
-my $line = <STDIN>;
-exit 2 unless defined $line;
-chomp $line;
-my @tokens = grep { length } split / /, $line;
+my $len = <STDIN>;
+exit 2 unless defined $len && $len =~ /\A([0-9]{1,8})\n\z/;
+$len = $1;
+my $line = "";
+exit 2 unless $len == 0 || (read(STDIN, $line, $len) // -1) == $len;
+my @tokens = grep { length } split /[ \t\n]+/, $line;
+$line = "";
+exit 6 if @tokens > $max_tokens;
+for my $t (@tokens) {
+  exit 6 if length($t) > $max_bytes;
+}
 my $s = do { local $/; <STDIN> };
 $s = "" unless defined $s;
 my (%end, $places);
@@ -288,21 +303,6 @@ for my $t (@tokens) {
 print $out, ".";
 exit 0;
 '
-
-# Round 139 (owner, 2026-12-21; review round 124's C1): curl's own message, given only when it is safe: none of the
-# run's tokens in it (none belongs there: one found is answer text, or worse), nothing else shaped like a credential
-# (20 or more characters with no space: one the run never registered), and redact within its bounds; else only
-# REDACT_WITHHELD. Cut to 200 bytes only once it is safe, never before.
-safe_diag() { # <curl's message>
-  local d="$1" r long='[^[:space:]]{20,}' LC_ALL=C
-  [[ -n "$d" ]] || return 0
-  r="$(redact "$d")" || r=""
-  if [[ "$r" != "$d" || "$d" =~ $long ]]; then
-    printf '%s' "$REDACT_WITHHELD"
-    return 0
-  fi
-  printf '%s' "${d:0:200}"
-}
 
 # Round 137 (owner, 2026-12-18; review round 122's C1): a token is looked up by its whole value only, compared
 # exactly, never by a pattern: one that ends, starts or holds another is never taken for it. A list is split only on
@@ -1989,33 +1989,50 @@ make_jwt() { make_jwt_try || die "$TRY_WHY"; }
 
 # A request as the app itself (with the JWT), for what only the app can ask: who it is, where it is
 # installed, a token. -q first: no ~/.curlrc. Sets LAST_OUT (the body only), LAST_HTTP, JWT_ERR
-# (curl's own message, kept apart so it can't spoil the body: round 56) and JWT_RC (curl's status);
+# (what went wrong, kept apart so it can't spoil the body: round 56) and JWT_RC (curl's status);
 # 1 unless curl finished cleanly with a 2xx. Round 109: no file at all. The headers come on curl's
-# standard input (-H @-), the body (no secret in it) is an argument, and curl's own message comes in
-# its answer (-w %{errormsg}, curl -s printing none of its own).
+# standard input (-H @-), the body (no secret in it) is an argument; curl -s prints no message of its own.
+# Round 140 (owner, 2026-12-21; review round 125's C2 = SEC-1): curl is never asked for its message (no
+# %{errormsg}), and a line where one could come is dropped unread: JWT_ERR is only curl_failure's.
 jwt_call() { # <method> <path> [json body]
-  local args=(-q -s --proto "=https" --max-time "$CALL_SECS" -X "$1" -H @- -w '\nFRG26-ERR %{errormsg}\nHTTP %{http_code}')
-  local out err=""
+  local args=(-q -s --proto "=https" --max-time "$CALL_SECS" -X "$1" -H @- -w '\nFRG26-ERR\nHTTP %{http_code}')
+  local out
   if [[ -n "${3:-}" ]]; then args+=(-H "Content-Type: application/json" --data-binary "$3"); fi
   JWT_RC=0
   into out jwt_curl "${args[@]}" "https://api.github.com/$2" || JWT_RC=$?
   LAST_HTTP="$(printf '%s\n' "$out" | tail -n 1 | sed -n 's/^HTTP \([0-9][0-9][0-9]\)$/\1/p')"
   if [[ -n "$LAST_HTTP" ]]; then out="$(printf '%s\n' "$out" | sed '$d')"; fi
-  if [[ "$(printf '%s\n' "$out" | tail -n 1)" == "FRG26-ERR"* ]]; then
-    err="$(printf '%s\n' "$out" | tail -n 1 | sed 's/^FRG26-ERR *//')"
-    out="$(printf '%s\n' "$out" | sed '$d')"
-  fi
+  if [[ "$(printf '%s\n' "$out" | tail -n 1)" == "FRG26-ERR"* ]]; then out="$(printf '%s\n' "$out" | sed '$d')"; fi
   # Round 137 (owner; review round 122's SEC-1): for the token request alone (JWT_KEEP, request_token's own), the body
   # as it came, so the tokens in it are read before anything is redacted from it; request_token takes it at once.
   if [[ -n "${JWT_KEEP:-}" ]]; then LAST_OUT="$out"; else LAST_OUT="$(redact "$out")"; fi
   out=""
-  # Round 139 (owner, 2026-12-21; review round 124's C1): curl's message about the token request (JWT_KEEP) is kept
-  # as it came, in memory, never said or cut while the request's tokens are registered (signals held: nothing is said
-  # meanwhile); request_token makes it safe (safe_diag) only after. Any other request's message is made safe at once.
-  JWT_ERR="${err:+curl: ($JWT_RC) $err}"
-  err=""
-  [[ -n "${JWT_KEEP:-}" ]] || JWT_ERR="$(safe_diag "$JWT_ERR")"
+  JWT_ERR=""
+  [[ $JWT_RC -eq 0 ]] || JWT_ERR="$(curl_failure "$JWT_RC")"
   [[ $JWT_RC -eq 0 && "$LAST_HTTP" =~ ^2[0-9][0-9]$ ]]
+}
+
+# Round 140 (owner, 2026-12-21; review round 125's C2 = SEC-1): what a failed request says of curl: its status, checked
+# to be a number, and a fixed phrase for it; never curl's own words, which no redaction can know to be safe.
+curl_failure() { # <curl's status>
+  local n="${1:-}" what
+  [[ "$n" =~ ^[0-9]{1,3}$ ]] || { printf 'curl: (unknown) an error not described here'; return 0; }
+  case "$n" in
+    6) what="the host's name could not be found" ;;
+    7) what="no connection could be made" ;;
+    18) what="the transfer ended before the whole answer came" ;;
+    23) what="the answer could not be kept" ;;
+    26) what="the request could not be read" ;;
+    28) what="the request timed out" ;;
+    35) what="the secure connection could not be made" ;;
+    52) what="the server answered nothing" ;;
+    55) what="sending the request failed" ;;
+    56) what="receiving the answer failed" ;;
+    60) what="the server's certificate could not be checked" ;;
+    92) what="the HTTP/2 stream failed" ;;
+    *) what="an error not described here" ;;
+  esac
+  printf 'curl: (%s) %s' "$n" "$what"
 }
 
 # curl as the app, the JWT's headers on its standard input through a pipe (round 109): a process
@@ -2072,23 +2089,36 @@ need_app_identity() { need_app_identity_try || die "$TRY_WHY"; }
 # a quote, a backslash or * ? [ (the run keeps its tokens in lists split on spaces, where those would be read as a
 # file pattern), each once: never a cut or misread piece, a number, a boolean, an array, an object or null. A token
 # of other characters is not recovered (GitHub's are letters, digits, . _ -): its request stays possibly issued. The reading stops at the first piece that is not JSON, or a closing bracket that does not match: past it, no
-# string's bounds are known, so nothing more is recovered. Prints one line: 1 if whole (else 0), the number of token
-# fields, the number of those whose value does not count, then each token, in the order they came (round 139: its first
-# TOKEN_ANSWER_MAX only). Nothing, and a
-# status other than 0, if the answer could not be read whole (over 1 MiB, over 10 s).
+# string's bounds are known, so nothing more is recovered.
 # Round 139 (owner's choice, 2026-12-21): it lists at most TOKEN_ANSWER_MAX tokens (its first, each once), so an
 # answer of thousands gives request_token a short line; a full list may have left more out (RECOVER_MAX).
-readonly TOKEN_ANSWER_MAX=65
-token_answer() { # its input: the answer
-  /usr/bin/env -i "$READ_PERL" -e "$TOKEN_ANSWER" "$TOKEN_ANSWER_MAX" 2>/dev/null
+# Round 140 (owner, 2026-12-21; review round 125's C1 = SEC-2): its time is what is left of the request's reading
+# deadline (read_by, request_token's), given as its second argument, never an allowance of its own; at that time the
+# kernel ends it (an alarm never caught), even inside one match. So that a token it has found survives that, it hands
+# each back as soon as its scan has it, on a line of its own, "<token> ." (each line written whole until done), and
+# only after its scan checks that the answer is whole; its last line, "END <1 if whole, else 0> <token fields> <of
+# those, values that do not count> <tokens handed back>", says it read the answer to its end. Nothing, and a status
+# other than 0, if the answer could not be read whole (over 1 MiB).
+readonly TOKEN_ANSWER_MAX=65 ANSWER_READ_SECS=3
+token_answer() { # <seconds> — its input: the answer
+  /usr/bin/env -i "$READ_PERL" -e "$TOKEN_ANSWER" "$TOKEN_ANSWER_MAX" "$1" 2>/dev/null
 }
 # shellcheck disable=SC2016 # perl's own $, never bash's
 readonly TOKEN_ANSWER='
 binmode STDIN;
 binmode STDOUT;
-$SIG{ALRM} = sub { exit 6 };
-alarm 10;
+$SIG{ALRM} = "DEFAULT";
 my $max = ($ARGV[0] // "") =~ /\A[1-9][0-9]{0,3}\z/ ? $ARGV[0] : exit 3;
+my $left = ($ARGV[1] // "") =~ /\A[1-9][0-9]{0,3}\z/ ? $ARGV[1] : exit 3;
+alarm $left;
+sub out { # a line, written whole however many writes it takes
+  my $s = shift;
+  while (length $s) {
+    my $w = syswrite STDOUT, $s;
+    exit 2 unless defined $w && $w > 0;
+    substr($s, 0, $w) = "";
+  }
+}
 my ($buf, $n) = ("", 0);
 while (1) {
   $n = sysread STDIN, $buf, 65536, length $buf;
@@ -2096,20 +2126,6 @@ while (1) {
   last if $n == 0;
   exit 7 if length($buf) > 1048576;
 }
-my $whole = 0;
-(my $t = $buf) =~ s/[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}//g;
-my $re = qr{
-  (?(DEFINE)
-    (?<ws> [\x20\x09\x0A\x0D]*+ )
-    (?<str> " (?: [^"\\\x00-\x1F]++ | \\ (?: ["\\/bfnrt] | u[0-9A-Fa-f]{4} ) )*+ " )
-    (?<num> -? (?: 0 | [1-9][0-9]*+ ) (?: \. [0-9]++ )?+ (?: [eE] [+-]? [0-9]++ )?+ )
-    (?<obj> \{ (?&ws) (?: (?&str) (?&ws) : (?&ws) (?&val) (?&ws) (?: , (?&ws) (?&str) (?&ws) : (?&ws) (?&val) (?&ws) )*+ )?+ \} )
-    (?<arr> \[ (?&ws) (?: (?&val) (?&ws) (?: , (?&ws) (?&val) (?&ws) )*+ )?+ \] )
-    (?<val> (?&obj) | (?&arr) | (?&str) | (?&num) | true | false | null )
-  )
-  \A (?&ws) (?&obj) (?&ws) \z
-}x;
-$whole = 1 if $t !~ /[\x80-\xFF]/ && $buf =~ $re;
 my $str = qr{ " ( (?: [^"\\\x00-\x1F]++ | \\ (?: ["\\/bfnrt] | u[0-9A-Fa-f]{4} ) )*+ ) " }x;
 my $num = qr{ -? (?: 0 | [1-9][0-9]*+ ) (?: \. [0-9]++ )?+ (?: [eE] [+-]? [0-9]++ )?+ }x;
 my %esc = ("\"" => "\"", "\\" => "\\", "/" => "/", b => "\x08", f => "\x0C", n => "\x0A", r => "\x0D", t => "\x09");
@@ -2134,7 +2150,7 @@ while (1) {
   if ($buf =~ /\G$str/gc) {
     my $d = text($1);
     if ($value) {
-      if (defined $d && $d =~ /\A[\x21\x23-\x29\x2B-\x3E\x40-\x5A\x5D-\x7E]{1,4096}\z/) { push @tokens, $d if !$seen{$d}++ && @tokens < $max } else { $bad++ }
+      if (defined $d && $d =~ /\A[\x21\x23-\x29\x2B-\x3E\x40-\x5A\x5D-\x7E]{1,4096}\z/) { if (!$seen{$d}++ && @tokens < $max) { push @tokens, $d; out("$d .\n") } } else { $bad++ }
     } elsif (@open == 1 && $open[0] eq "{" && ($prev eq "{" || $prev eq ",") && defined $d && $d eq "token") {
       $key = 1;
     }
@@ -2161,9 +2177,68 @@ while (1) {
   }
 }
 $bad++ if $want;
-print join(" ", $whole, $keys, $bad, @tokens), "\n";
+# Only now, every token handed back: whether the answer is one whole JSON object.
+my $whole = 0;
+(my $t = $buf) =~ s/[\xC2-\xDF][\x80-\xBF]|\xE0[\xA0-\xBF][\x80-\xBF]|[\xE1-\xEC\xEE\xEF][\x80-\xBF]{2}|\xED[\x80-\x9F][\x80-\xBF]|\xF0[\x90-\xBF][\x80-\xBF]{2}|[\xF1-\xF3][\x80-\xBF]{3}|\xF4[\x80-\x8F][\x80-\xBF]{2}//g;
+my $re = qr{
+  (?(DEFINE)
+    (?<ws> [\x20\x09\x0A\x0D]*+ )
+    (?<str> " (?: [^"\\\x00-\x1F]++ | \\ (?: ["\\/bfnrt] | u[0-9A-Fa-f]{4} ) )*+ " )
+    (?<num> -? (?: 0 | [1-9][0-9]*+ ) (?: \. [0-9]++ )?+ (?: [eE] [+-]? [0-9]++ )?+ )
+    (?<obj> \{ (?&ws) (?: (?&str) (?&ws) : (?&ws) (?&val) (?&ws) (?: , (?&ws) (?&str) (?&ws) : (?&ws) (?&val) (?&ws) )*+ )?+ \} )
+    (?<arr> \[ (?&ws) (?: (?&val) (?&ws) (?: , (?&ws) (?&val) (?&ws) )*+ )?+ \] )
+    (?<val> (?&obj) | (?&arr) | (?&str) | (?&num) | true | false | null )
+  )
+  \A (?&ws) (?&obj) (?&ws) \z
+}x;
+$whole = 1 if $t !~ /[\x80-\xFF]/ && $buf =~ $re;
+out(join(" ", "END", $whole, $keys, $bad, scalar @tokens) . "\n");
 exit 0;
 '
+
+# Round 140 (owner, 2026-12-21; review round 125's C1 = SEC-2): token_answer's lines as one line, as request_token
+# reads it: "<whole> <token fields> <values that do not count> <token>…". Only lines that came whole are taken, each
+# token's "<token> ." (its characters checked again, at most 4096), in order, stopping at the first that is not; then
+# its END line, whose count must match. Without that END line the answer was not read to its end: "0 0 1" and the
+# tokens handed back, and ANSWER_CUT=yes when its time ran out or a signal ended it (status "none": never run, for
+# want of time; or 128 and above), or it had handed tokens back, so whatever it had not handed back is unknown.
+ANSWER_LINE="" ANSWER_CUT=""
+answer_line() { # <token_answer's output> <its status, or none>
+  local out="$1" l toks="" n=0 end="" ended="" globs="" IFS=$'\n'
+  local tf='^([]!#-)+->@-Z^-~]+) \.$' ef='^END ([01]) ([0-9]{1,7}) ([0-9]{1,7}) ([0-9]{1,3})$'
+  ANSWER_LINE="" ANSWER_CUT=""
+  [[ $- == *f* ]] || { globs=on; set -f; }
+  for l in $out; do
+    if [[ -n "$ended" ]]; then
+      end=""
+      break
+    fi
+    if [[ "$l" =~ $tf && ${#BASH_REMATCH[1]} -le 4096 ]]; then
+      toks="$toks ${BASH_REMATCH[1]}"
+      n=$((n + 1))
+    elif [[ "$l" =~ $ef ]] && [[ ${BASH_REMATCH[4]} -eq $n ]]; then
+      end="${BASH_REMATCH[1]} ${BASH_REMATCH[2]} ${BASH_REMATCH[3]}"
+      ended=yes
+    else
+      break
+    fi
+  done
+  [[ -z "$globs" ]] || set +f
+  if [[ -n "$end" ]]; then
+    ANSWER_LINE="$end$toks"
+    return 0
+  fi
+  ANSWER_LINE="0 0 1$toks"
+  if [[ "$2" == none || -n "$toks" ]] || [[ "$2" =~ ^[0-9]+$ && $2 -ge 128 ]]; then ANSWER_CUT=yes; fi
+}
+
+# Round 140 (owner, 2026-12-21; review round 125's C1 = SEC-2): <command>, ended by the kernel at <seconds> however it
+# runs: perl sets an alarm (its action the default) and becomes the command, which keeps it. An empty environment but
+# PATH, so nothing changes what perl runs (PERL5OPT and the like); the command's input is this function's.
+timed() { # <seconds> <command> [args…]
+  # shellcheck disable=SC2016 # perl's own $, never bash's
+  /usr/bin/env -i PATH="$PATH" "$READ_PERL" -e '$SIG{ALRM} = "DEFAULT"; my $s = shift; exit 3 unless defined $s && $s =~ /\A[1-9][0-9]{0,3}\z/; alarm $s; exec { $ARGV[0] } @ARGV; exit 127' "$@"
+}
 
 # The one token request (round 60, C1: mint, key-check and suspend-check all use it), with every
 # safeguard the clean-up relies on. Asked once, never again (owner, round 56). GitHub issues a token
@@ -2203,17 +2278,25 @@ exit 0;
 # body let go (a cleared variable: no claim that the memory it held is erased). A token is the run's already only
 # when it is one of the run's exactly (issued_has, in_list), never one that ends, starts or holds it.
 request_token() { # <request json>
-  local LC_ALL=C t meta label read i raw more=""
+  local LC_ALL=C t meta label read i raw more="" cut="" secs rc start read_by
   # shellcheck disable=SC2034 # read by jwt_call, which this request calls: the body as it came
   local JWT_KEEP=1
   # Round 139 (owner; review round 124's SEC-1): what redact does for this request ends by the hold's own bound, CALL_SECS
   # + 5 from its start (round 76), so a stop held meanwhile is acted on within it; past it, the text is withheld.
+  # Round 140 (owner, 2026-12-21; review round 125's C1 = SEC-2): one deadline from the request's start, on this shell's
+  # own clock (redact's): the answer and then a token's details are read by read_by (CALL_SECS + ANSWER_READ_SECS),
+  # each given only what is left of it, none with less than a second left; registration (at most RECOVER_MAX tokens,
+  # from at most TOKEN_ANSWER_MAX listed) and redaction (by REDACT_BY, or withheld) take the 2 s after. Registration is
+  # never cut short: a token handed back is registered whatever the time.
   local REDACT_BY
-  REDACT_BY=$(($(date +%s) + CALL_SECS + 5))
+  start=$((CLOCK0 + SECONDS))
+  REDACT_BY=$((start + CALL_SECS + 5))
+  read_by=$((start + CALL_SECS + ANSWER_READ_SECS))
   local -a got
   # token_answer's line: each token of the characters it allows only (no space, quote, backslash, * ? [).
   local form='^[01] [0-9]+ [0-9]+( []!#-)+->@-Z^-~]+)*$'
   REQ_OK=0 REQ_WHOLE=no REQ_ACCEPTED=no REQ_TOKEN=no REQ_UNRECEIVED=no REQ_ANSWER="" REQ_RECOVERED="" REQ_LABELS=""
+  REQ_META=no
   REQ_AT="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
   label="${MINT_LABEL:-token$((MINTED + 1))}"
   # Signals held from here (DEFERRING): into holds the answer, which holds the token, in memory.
@@ -2222,8 +2305,16 @@ request_token() { # <request json>
   jwt_call POST "app/installations/$INSTALLATION_ID/access_tokens" "$1" || REQ_OK=1
   raw="$LAST_OUT"
   LAST_OUT=""
-  # Through pipes, never a here-string: bash 3.2 keeps a here-string in a temp file (round 109).
-  read="$(printf '%s' "$raw" | token_answer)" || read=""
+  # Through pipes, never a here-string: bash 3.2 keeps a here-string in a temp file (round 109). Round 140: within what
+  # is left of read_by; with less than a second, not read at all (its tokens unknown).
+  secs=$((read_by - CLOCK0 - SECONDS)) rc=none read=""
+  if [[ $secs -ge 1 ]]; then
+    rc=0
+    read="$(printf '%s' "$raw" | token_answer "$secs")" || rc=$?
+  fi
+  answer_line "$read" "$rc"
+  read="$ANSWER_LINE" cut="$ANSWER_CUT"
+  ANSWER_LINE=""
   # Unreadable: not whole, and a token field whose value does not count.
   [[ "$read" =~ $form ]] || read="0 0 1"
   # shellcheck disable=SC2206 # digits and tokens with no space or * ? [ (form): one word each, never a file pattern
@@ -2238,7 +2329,13 @@ request_token() { # <request json>
     OUTSTANDING="$OUTSTANDING $t"
     MINTED=$((MINTED + 1))
     ISSUED="$ISSUED $label=$t"
-    meta="$(printf '%s' "$raw" | jq -S -c '{expires_at, permissions, repository_selection, repositories: [.repositories[]?.full_name]}' 2>/dev/null || echo unreadable)"
+    # Round 140 (owner): within what is left of the same read_by, never an allowance of its own; not read in time, its
+    # details stay unknown (REQ_META no): the token stays received, its expiry unknown (mint_try revokes it at once).
+    secs=$((read_by - CLOCK0 - SECONDS)) meta=""
+    if [[ $secs -ge 1 ]]; then
+      meta="$(printf '%s' "$raw" | timed "$secs" jq -S -c '{expires_at, permissions, repository_selection, repositories: [.repositories[]?.full_name]}' 2>/dev/null)" || meta=""
+    fi
+    if [[ -n "$meta" ]]; then REQ_META=yes; else meta=unreadable; fi
     ISSUED_META="$ISSUED_META$label $meta
 "
     REQ_ACCEPTED=yes REQ_TOKEN=yes
@@ -2275,12 +2372,14 @@ request_token() { # <request json>
       REQ_UNRECEIVED=yes
     fi
     if [[ -n "$more" ]]; then CAPPED_FROM="$CAPPED_FROM $label"; fi
+    # Round 140: an answer not read to its end (never whole, so always here): what it held past the tokens handed back
+    # is unknown, and the report says so.
+    if [[ -n "$cut" ]]; then CUT_FROM="$CUT_FROM $label"; fi
   fi
-  # Every token it brought registered: only now the answer, and curl's message, redacted of them too. Round 139: an
-  # answer holding tokens past the cap is withheld whole (they were never registered); curl's message is made safe,
-  # and only then cut (safe_diag).
-  if [[ -n "$more" ]]; then REQ_ANSWER="$REDACT_WITHHELD"; else REQ_ANSWER="$(redact "$raw")"; fi
-  JWT_ERR="$(safe_diag "$JWT_ERR")"
+  # Every token it brought registered: only now the answer redacted of them too. Round 139: an answer holding tokens
+  # past the cap is withheld whole (they were never registered); round 140: one not read to its end too. Round 140:
+  # curl's words are never kept (jwt_call).
+  if [[ -n "$more" || -n "$cut" ]]; then REQ_ANSWER="$REDACT_WITHHELD"; else REQ_ANSWER="$(redact "$raw")"; fi
   raw="" read="" t=""
   got=()
   # The pending record goes only once the token is registered or the answer settled.
@@ -2335,6 +2434,18 @@ mint_try() { # <request json> <narrowed|whole> [permissions json, sorted]
   # Round 135 (owner; review round 120's C2): an answer that is not one whole JSON object did not end cleanly either,
   # whatever its status: jq alone would read such a token's permissions as asked (nan, 01) or not at all. Round 136:
   # such an answer is never accepted (above).
+  # Round 140 (owner, 2026-12-21; review round 125's C1 = SEC-2, point 3): a token received whole whose details were not
+  # read within the request's time (REQ_META), or whose answer redact withheld, stays received: revoked at once, bounded,
+  # and checked by the clean-up, which can't confirm it with no expiry it can trust; the step stops. Never judged by
+  # details it could not read.
+  if [[ "$REQ_META" != yes || "$ans" == *"$REDACT_WITHHELD"* ]]; then
+    if revoke_token; then
+      try_fail "the token's details could not be read in time; it was revoked" "GitHub issued a token, but its details (expiry, permissions, repositories) could not be read within the request's time: it was revoked, and the clean-up checks it; its expiry is unknown"
+      return 1
+    fi
+    try_fail "the token's details could not be read in time; revoking it failed" "GitHub issued a token, but its details (expiry, permissions, repositories) could not be read within the request's time, and revoking it failed: the exit clean-up tries once more and checks it; its expiry is unknown"
+    return 1
+  fi
   t="$TOKEN"
   if [[ ! "$t" =~ ^ghs_[A-Za-z0-9._-]+$ ]] || [[ ${#t} -lt 30 || ${#t} -gt 4096 ]]; then
     if revoke_token; then
@@ -2393,7 +2504,8 @@ revoke_token() { # [seconds] DELETE /installation/token, which GitHub documents 
   # A network hang can't hold it: at most CALL_SECS, less near the clean-up's cap (rounds 52, 53).
   in_list "$REVOKE_SENT" "$TOKEN" || REVOKE_SENT="$REVOKE_SENT $TOKEN"
   with_timeout "$secs" app_gh api -X DELETE installation/token >/dev/null 2>&1 || rc=$?
-  if [[ $rc -ne 0 ]]; then say "note: revoking a token failed or timed out; GitHub expires it within an hour"; fi
+  # Round 140 (owner): never "within the hour": a token recovered from an answer may have been issued at a time unknown.
+  if [[ $rc -ne 0 ]]; then say "note: revoking a token failed or timed out; it expires an hour after GitHub issued it; its issuance time may be unknown"; fi
   REVOKED_TOKENS="$REVOKED_TOKENS $TOKEN"
   # Round 133 (review round 118's SEC-4): OUTSTANDING is the tokens this run may still ask GitHub to revoke; leaving
   # it says no more than that no further request is due. A token leaves it in three ways:
@@ -4308,6 +4420,8 @@ report_unreceived() {
     local sent="the request was sent at $at by this Mac's clock" capped=""
     # Round 139 (owner's choice): an answer with more tokens than the run recovers from one.
     if in_list "$CAPPED_FROM" "$label"; then capped=" Its answer held more tokens than this run recovers from one answer ($RECOVER_MAX): the rest were neither registered, revoked nor checked."; fi
+    # Round 140 (owner): an answer whose reading stopped before its end: never "every token recovered".
+    if in_list "$CUT_FROM" "$label"; then capped="$capped Its answer was not read to its end within the request's time (or a stop came first): any token in it beyond those recovered here is unknown, never registered, revoked nor checked."; fi
     rec="$(printf '%s' "$RECOVERED_FROM" | awk -v l="$label" '$1 == l { $1 = ""; sub(/^ /, ""); print; exit }')"
     if [[ -n "$rec" ]]; then
       say "TOKEN $label possibly issued, never received: its request's answer did not end cleanly with one whole token answer, so whether and what GitHub issued is unknown. Recovered from it and registered: $rec (revoked and checked like any, their expiry unknown).$capped GitHub may also have issued a token this run did not recover, which it can't revoke or check. If so, it carries at most: repositories $repos; permissions $perms; its expiry is unknown: GitHub gives such a token one hour from when it issues it, and this run doesn't know whether or when that was ($sent). This run does not ask for it again"
