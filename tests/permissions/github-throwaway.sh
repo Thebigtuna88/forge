@@ -2202,15 +2202,22 @@ exit 0;
 # its END line, whose count must match. Without that END line the answer was not read to its end: "0 0 1" and the
 # tokens handed back, and ANSWER_CUT=yes whatever the cause (never run for want of time, its alarm, a stop's signal,
 # or the reader failing: round 141, owner; review round 126's C1 = SEC-3), so whatever it had not handed back is
-# unknown and the answer's text is withheld.
+# unknown and the answer's text is withheld. Round 142 (owner, 2026-12-22; review round 127's C1 + C2 = SEC-1): its
+# output is followed by "RC <its status>" on a line of its own (request_token), so a line counts only if its newline
+# came too (one without it runs into the RC line and fits no form), and the END line only if "RC 0", the last line,
+# follows it: a reader that failed or was stopped, even after its END line, never counts as having read the answer.
 ANSWER_LINE="" ANSWER_CUT=""
-answer_line() { # <token_answer's output, or nothing when it was not run>
-  local out="$1" l toks="" n=0 end="" ended="" globs="" IFS=$'\n'
+answer_line() { # <token_answer's output then "RC <its status>", or nothing when it was not run>
+  local out="$1" l toks="" n=0 end="" ended="" closed="" globs="" IFS=$'\n'
   local tf='^([]!#-)+->@-Z^-~]+) \.$' ef='^END ([01]) ([0-9]{1,7}) ([0-9]{1,7}) ([0-9]{1,3})$'
   ANSWER_LINE="" ANSWER_CUT=""
   [[ $- == *f* ]] || { globs=on; set -f; }
   for l in $out; do
     if [[ -n "$ended" ]]; then
+      if [[ -z "$closed" && "$l" == "RC 0" ]]; then
+        closed=yes
+        continue
+      fi
       end=""
       break
     fi
@@ -2225,7 +2232,7 @@ answer_line() { # <token_answer's output, or nothing when it was not run>
     fi
   done
   [[ -z "$globs" ]] || set +f
-  if [[ -n "$end" ]]; then
+  if [[ -n "$end" && -n "$closed" ]]; then
     ANSWER_LINE="$end$toks"
     return 0
   fi
@@ -2289,7 +2296,9 @@ request_token() { # <request json>
   # own clock (redact's): the answer and then a token's details are read by read_by (CALL_SECS + ANSWER_READ_SECS),
   # each given only what is left of it, none with less than a second left; registration (at most RECOVER_MAX tokens,
   # from at most TOKEN_ANSWER_MAX listed) and redaction (by REDACT_BY, or withheld) take the 2 s after. Registration is
-  # never cut short: a token handed back is registered whatever the time.
+  # never cut short: a token handed back is registered whatever the time. Round 142 (owner, 2026-12-22; review round
+  # 127's C4; docs/decisions/2026-12-22-frg26-registration-size-bound.md): an accepted limit for stage 1 only, bounded by
+  # size (those counts, each token at most 4096 bytes), not a clock: no time bound is claimed for it.
   local REDACT_BY
   start=$((CLOCK0 + SECONDS))
   REDACT_BY=$((start + CALL_SECS + 5))
@@ -2311,8 +2320,9 @@ request_token() { # <request json>
   # is left of read_by; with less than a second, not read at all (its tokens unknown).
   secs=$((read_by - CLOCK0 - SECONDS)) read=""
   if [[ $secs -ge 1 ]]; then
-    # Its output kept even when it fails: the tokens it handed back before.
-    read="$(printf '%s' "$raw" | token_answer "$secs")" || true
+    # Its output kept even when it fails: the tokens it handed back before. Then its status (pipefail: the reader's),
+    # on a line of its own (round 142: answer_line).
+    read="$(printf '%s' "$raw" | token_answer "$secs"; printf 'RC %s\n' "$?")"
   fi
   answer_line "$read"
   read="$ANSWER_LINE" cut="$ANSWER_CUT"
@@ -2441,8 +2451,18 @@ mint_try() { # <request json> <narrowed|whole> [permissions json, sorted]
   # Round 140 (owner, 2026-12-21; review round 125's C1 = SEC-2, point 3): a token received whole whose details were not
   # read within the request's time (REQ_META), or whose answer redact withheld, stays received: revoked at once, bounded,
   # and checked by the clean-up, which can't confirm it with no expiry it can trust; the step stops. Never judged by
-  # details it could not read.
-  if [[ "$REQ_META" != yes || "$ans" == *"$REDACT_WITHHELD"* ]]; then
+  # details it could not read. Round 142 (owner, 2026-12-22; review round 127's C3): details read in time but the
+  # answer withheld: revoked and checked the same, but its expiry is known (what GitHub said, from a whole answer, kept
+  # in ISSUED_META), so its message never calls it unknown.
+  if [[ "$REQ_META" == yes && "$ans" == *"$REDACT_WITHHELD"* ]]; then
+    if revoke_token; then
+      try_fail "the token's answer could not be checked in time; it was revoked" "GitHub issued a token, and its details were read, but its answer could not be checked within the request's time (its text was withheld): it was revoked, and the clean-up checks it"
+      return 1
+    fi
+    try_fail "the token's answer could not be checked in time; revoking it failed" "GitHub issued a token, and its details were read, but its answer could not be checked within the request's time (its text was withheld), and revoking it failed: the exit clean-up tries once more and checks it"
+    return 1
+  fi
+  if [[ "$REQ_META" != yes ]]; then
     if revoke_token; then
       try_fail "the token's details could not be read in time; it was revoked" "GitHub issued a token, but its details (expiry, permissions, repositories) could not be read within the request's time: it was revoked, and the clean-up checks it; its expiry is unknown"
       return 1

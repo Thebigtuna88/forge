@@ -3721,24 +3721,48 @@ EOF
 test_a_reader_stopped_after_handing_back_two_tokens_keeps_them() {
   local shown=no
   # shellcheck disable=SC2016 # perl's own text
-  reader_stopped_case "stopped after handing back two tokens" 's/^\(\$whole = 1 if \)/1 while 1; \1/' 4 5
+  reader_stopped_case "stopped after handing back two tokens" 's/^\(\$whole = 1 if \)/1 while 1; \1/' "1 while 1;" 4 5
 }
 
 # The same, the copy's reader looping for ever before its scan: nothing handed back, nothing registered.
 test_a_reader_stopped_before_handing_back_any_token_keeps_none() {
   local shown=no
   # shellcheck disable=SC2016 # perl's own text
-  reader_stopped_case "stopped before handing back any" 's/^pos(\$buf) = 0;$/1 while 1; pos($buf) = 0;/'
+  reader_stopped_case "stopped before handing back any" 's/^pos(\$buf) = 0;$/1 while 1; pos($buf) = 0;/' "1 while 1;"
 }
 
-# One case of the two tests above (shown: the caller's).
-reader_stopped_case() { # <name> <sed expression for the copy's reader> [stand-in number…]
+# Round 142 (owner, 2026-12-22; review round 127's C1 + C2 = SEC-1): only what the reader wrote whole counts, and only
+# if it then ended cleanly. A copy's reader that fails (exit 2) right after its END line: its END does not count, the
+# answer was not read to its end, though both tokens it handed back are kept.
+test_a_reader_that_fails_after_its_end_line_leaves_the_answer_unread() {
+  local shown=no
+  # shellcheck disable=SC2016 # perl's own text
+  reader_stopped_case "fails after its END line" 's/^\(out(join(" ", "END".*\)$/\1 exit 2;/' "@tokens) . \"\\n\"); exit 2;" 4 5
+}
+
+# The same, a copy's reader writing its END line without its newline: the END does not count.
+test_a_reader_s_end_line_without_its_newline_does_not_count() {
+  local shown=no
+  # shellcheck disable=SC2016 # perl's own text
+  reader_stopped_case "END without its newline" 's/^\(out(join(" ", "END", .*\) \. "\\n");$/\1);/' "scalar @tokens));" 4 5
+}
+
+# The same, a copy's reader writing its first token's line without its newline and then failing: that line is not
+# whole, so its token is not taken (nothing handed back whole: nothing registered, the request's tokens unknown).
+test_a_reader_s_token_line_without_its_newline_is_not_taken() {
+  local shown=no
+  # shellcheck disable=SC2016 # perl's own text
+  reader_stopped_case "a token line without its newline" 's/out("\$d \.\\n") }/out("$d ."); exit 2 }/' 'out("$d ."); exit 2'
+}
+
+# One case of the tests above (shown: the caller's).
+reader_stopped_case() { # <name> <sed expression for the copy's reader> <text the copy's reader holds> [stand-in number…]
   local name="$1" t4 t5
   t4="$(cleanup_token 4)" t5="$(cleanup_token 5)"
   cleanup_stubs -e "$2"
-  shift 2
+  assert_contains "$TOKEN_ANSWER" "$3" "$name: the copy's reader"
+  shift 3
   whole_tokens_only
-  assert_contains "$TOKEN_ANSWER" "1 while 1;" "$name: the copy's reader"
   printf '{"token":"%s"} {"token":"%s"}' "$t4" "$t5" >"$T_TMP/answer-body"
   jwt_call() { LAST_HTTP=201 JWT_RC=0 JWT_ERR="" LAST_OUT="$(cat "$T_TMP/answer-body")"; }
   stopped_run_cleanup 0 "" 'mint_token; echo "NEXT TEST ACTION"'
@@ -3790,6 +3814,25 @@ test_a_token_request_s_refusal_never_shows_github_s_words() {
     assert_not_contains "$out" "sk_pw9" "$code: GitHub's words shown"
     assert_not_contains "$out" "Plain words" "$code: GitHub's words shown"
   done
+}
+
+# Round 142 (owner, 2026-12-22; review round 127's C3): a token issued as asked whose details were read in time, but
+# whose answer redact withheld, is revoked and checked as before, and its message says just that: never that its
+# expiry is unknown, since what GitHub said when it issued it was read from a whole answer and is kept. A redact that
+# withholds only the token answer.
+test_a_withheld_answer_with_its_details_read_is_not_called_of_unknown_expiry() {
+  local t4
+  t4="$(cleanup_token 4)"
+  cleanup_stubs
+  eval "real_$(declare -f redact)"
+  redact() { if [[ "$1" == *'"token"'* ]]; then printf '%s' "$REDACT_WITHHELD"; return 1; fi; real_redact "$@"; }
+  stopped_run_cleanup 0 "" 'mint_token; echo "NEXT TEST ACTION"'
+  assert_not_contains "$OUT" "NEXT TEST ACTION" "a test action after it"
+  assert_not_contains "$OUT" "$t4" "the token printed"
+  assert_contains "$OUT" "its details were read, but its answer could not be checked within the request's time" "its message"
+  assert_not_contains "$OUT" "could not be read within the request's time" "called unread"
+  assert_not_contains "$OUT" "its expiry is unknown" "called of unknown expiry"
+  assert_contains "$(cat "$T_TMP/calls")" "app_gh 4 api -X DELETE installation/token" "its revocation"
 }
 
 # Round 137 (owner, 2026-12-18; review round 122's C1): a token is looked up by its whole value only, compared
