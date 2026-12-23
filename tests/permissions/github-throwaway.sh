@@ -178,6 +178,8 @@ CLONE=""
 PHASE=""
 FAILS=0
 LAST_OUT=""
+LAST_SAFE=""        # the run's own summary of LAST_OUT, when it made one (round 147): what evidence() gives
+ERR_KEPT=""         # set while a caller keeps gh's and git's error output (into -2, s2d_post); else it is dropped
 LAST_RC=0
 LAST_PR=""
 OBS=""
@@ -726,6 +728,8 @@ stop_traps
 # each less near the clean-up's cap. A test checks that no gh, git or curl runs any other way, and
 # that none runs inside a command substitution or a pipeline, where bash would hold a stop until it
 # ended (a2-probe's own code aside, whose contract covers that): its output comes through into.
+# Round 147 (owner; review round 132's C1 = SEC-1): gh's and git's error output, GitHub's words in it, is dropped
+# unless the caller keeps it (ERR_KEPT: into -2, capture, s2d_post's file), so it never reaches the screen by itself.
 owner_gh() { with_timeout "$(call_secs)" owner_gh_run "$@"; }
 app_gh() { with_timeout "$(call_secs)" app_gh_run "$@"; }
 app_git() { with_timeout "$(git_secs "$@")" app_git_run "$@"; }
@@ -790,6 +794,7 @@ owner_gh_run() {
   (
     unset GH_TOKEN GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_HOST GH_REPO GH_CONFIG_DIR
     export GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 NO_COLOR=1
+    [[ -n "$ERR_KEPT" ]] || exec 2>/dev/null
     exec gh "$@"
   )
 }
@@ -805,6 +810,7 @@ app_gh_run() {
     unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN GH_REPO
     export GH_TOKEN="$TOKEN" GH_HOST=github.com GH_CONFIG_DIR=/var/empty \
       GH_PROMPT_DISABLED=1 GH_NO_UPDATE_NOTIFIER=1 NO_COLOR=1
+    [[ -n "$ERR_KEPT" ]] || exec 2>/dev/null
     exec gh "$@"
   )
 }
@@ -828,6 +834,7 @@ app_git_run() {
         export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=http.https://github.com/.extraheader GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $v"
         ;;
     esac
+    [[ -n "$ERR_KEPT" ]] || exec 2>/dev/null
     exec git -c credential.helper= -c core.askPass=/usr/bin/false -c core.hooksPath=/dev/null \
       -c commit.gpgsign=false -c protocol.allow=never -c protocol.https.allow=always \
       -c user.name="frg26-app-test" -c user.email="frg26-app-test@users.noreply.github.com" "$@"
@@ -838,7 +845,7 @@ app_git_run() {
 capture() {
   local out rc=0
   into -2 out "$@" || rc=$?
-  LAST_OUT="$(redact "$out")"
+  LAST_OUT="$(redact "$out")" LAST_SAFE=""
   LAST_RC=$rc
   return $rc
 }
@@ -879,10 +886,11 @@ capture() {
 # (read_whole twice); the job's status, the command's, is checked apart from it.
 into() { # [-2] [-b] <var> <command…>
   local _i_both="" _i_bytes="" _i_mark _i_var _i_f _i_pid _i_rc=0 _i_out="" _i_n="" _i_unread="" _i_expect="$WRITE_EXPECT" _i_secs _i_back
+  local ERR_KEPT="$ERR_KEPT" # round 147: -2 keeps gh's and git's error output, for the command it runs only
   WRITE_EXPECT=""
   while :; do
     case "$1" in
-      -2) _i_both=1 ;;
+      -2) _i_both=1 ERR_KEPT=1 ;;
       -b) _i_bytes=1 ;;
       *) break ;;
     esac
@@ -1238,9 +1246,105 @@ request_writes() { # <runner> <args…> — 0 if the request may change somethin
   [[ "$m" != GET && "$m" != get ]]
 }
 
-evidence() { # the last lines of LAST_OUT, on one line
-  printf '%s' "$LAST_OUT" | tail -n 3 | tr '\n\t' '  ' | cut -c1-240
+# What is known of the last answer, on one line. Round 147 (owner, 2026-12-23; review round 132's C1 = SEC-1): never
+# its words, since redaction knows only this run's own credentials: the run's own summary of it (LAST_SAFE), else its
+# status and the HTTP code that gh's last line names.
+evidence() {
+  if [[ -n "$LAST_SAFE" ]]; then printf '%s' "$LAST_SAFE"; return; fi
+  local last h="" re='\(HTTP ([1-5][0-9][0-9])\)$'
+  last="$(printf '%s' "$LAST_OUT" | tail -n 1 | tr -d '\r')"
+  if [[ "$last" =~ $re ]]; then h=", HTTP ${BASH_REMATCH[1]}"; fi
+  printf 'status %s%s; its words not shown' "$LAST_RC" "$h"
 }
+
+# Round 147 (owner: "One rule everywhere"): a value read from GitHub's answer is printed only in its expected shape,
+# else as [other]. Shapes: num; sha (40 hex); time (UTC, to the second); login (GitHub's form, [bot] allowed); repo
+# (owner/name); word (one of SHOWN_WORDS); perms (a JSON object of name: read|write|admin); repos (a JSON list of
+# repo); issue_url (one of REPO2's issues, as the API names it); known (one of the wanted values, or of their lines).
+readonly SHOWN_WORDS="true false null none error unknown unreadable open closed all selected read write admin User Bot
+Organization OPEN CLOSED MERGED MERGEABLE CONFLICTING UNKNOWN BEHIND BLOCKED CLEAN DIRTY DRAFT HAS_HOOKS UNSTABLE
+APPROVED CHANGES_REQUESTED REVIEW_REQUIRED OWNER MEMBER COLLABORATOR CONTRIBUTOR FIRST_TIME_CONTRIBUTOR FIRST_TIMER
+MANNEQUIN NONE"
+shown() ( # [-e] <shapes, |-separated> <value> [wanted…] — <value>, or [other]; with -e, each of its words so
+  set -f
+  if [[ "$1" != -e ]]; then
+    if shown_is "$@"; then printf '%s' "$2"; else printf '[other]'; fi
+    exit 0
+  fi
+  shift
+  local shown_shapes="$1" shown_v="$2" shown_item shown_out=""
+  shift 2
+  for shown_item in $shown_v; do
+    if shown_is "$shown_shapes" "$shown_item" "$@"; then shown_out="$shown_out $shown_item"; else shown_out="$shown_out [other]"; fi
+  done
+  printf '%s' "${shown_out# }"
+)
+
+shown_is() { # <shapes, |-separated> <value> [wanted…] — whether <value> has one of the shapes
+  local shapes="$1" v="$2" s w re n
+  local login='[A-Za-z0-9](-?[A-Za-z0-9]){0,38}' name='[A-Za-z0-9._-]{1,100}'
+  shift 2
+  local IFS='|'
+  for s in $shapes; do
+    case "$s" in
+      num) re='^[0-9]{1,15}$' ;;
+      sha) re='^[0-9a-f]{40}$' ;;
+      time) re='^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$' ;;
+      login) re="^$login(\\[bot\\])?\$" ;;
+      repo) re="^$login/$name\$" ;;
+      perms)
+        [[ "$v" != "{}" ]] || return 0
+        re='^\{"[a-z_]{1,40}":"(read|write|admin)"(,"[a-z_]{1,40}":"(read|write|admin)")*\}$'
+        ;;
+      repos) re="^\\[(\"$login/$name\"(,\"$login/$name\")*)?\\]\$" ;;
+      word)
+        [[ -n "$v" && "$v" != *[[:space:]]* && " $(printf '%s' "$SHOWN_WORDS" | tr '\n' ' ') " == *" $v "* ]] && return 0
+        continue
+        ;;
+      issue_url)
+        n="${v##*/}"
+        [[ "$n" =~ ^[0-9]{1,12}$ && "$v" == "https://api.github.com/repos/$REPO2/issues/$n" ]] && return 0
+        continue
+        ;;
+      known)
+        for w in "$@"; do [[ -n "$v" && $'\n'"$w"$'\n' == *$'\n'"$v"$'\n'* ]] && return 0; done
+        continue
+        ;;
+      *) continue ;;
+    esac
+    [[ "$v" =~ $re ]] && return 0
+  done
+  return 1
+}
+
+# What GitHub said it issued (ISSUED_META's or MINT_ANSWER's JSON), each field only in its shape (round 147).
+meta_shown() { # <json>
+  local e p s r
+  printf '%s' "$1" | jq -e 'type == "object"' >/dev/null 2>&1 || { printf 'unreadable'; return; }
+  e="$(printf '%s' "$1" | jq -r '.expires_at | tostring' 2>/dev/null)" || e=""
+  p="$(printf '%s' "$1" | jq -S -c '.permissions' 2>/dev/null)" || p=""
+  s="$(printf '%s' "$1" | jq -r '.repository_selection | tostring' 2>/dev/null)" || s=""
+  r="$(printf '%s' "$1" | jq -r '.repositories // [] | if type == "array" then .[] | tostring else "[other]" end' 2>/dev/null)" || r="[other]"
+  printf 'expires_at %s, permissions %s, repository_selection %s, repositories %s' \
+    "$(shown time "$e")" "$(shown perms "$p")" "$(shown word "$s")" "$(shown -e repo "$r")"
+}
+
+# The probe's read-back of an object it made (probe_read_back's fields, one a line), each field only in its shape
+# (round 147); an answer not of that many lines is said to be so.
+kept_shown() ( # <comment|issue> <the read-back>
+  set -f
+  local IFS=$'\n'
+  local -a kept_fields kept_shapes
+  # shellcheck disable=SC2206 # split on lines on purpose, globbing off
+  kept_fields=($2)
+  if [[ "$1" == comment ]]; then kept_shapes=(num login word word 'login|word' issue_url); else kept_shapes=(num word login word word 'login|word' word); fi
+  [[ ${#kept_fields[@]} -eq ${#kept_shapes[@]} ]] || { printf 'an answer not of its form'; exit 0; }
+  local kept_i kept_out=""
+  for ((kept_i = 0; kept_i < ${#kept_shapes[@]}; kept_i++)); do
+    kept_out="$kept_out $(shown "${kept_shapes[$kept_i]}" "${kept_fields[$kept_i]}")"
+  done
+  printf '%s' "${kept_out# }"
+)
 
 # --- How an attempt is judged ---------------------------------------------------------------
 # A refusal counts only when GitHub says why in its own words. Anything else (a network error, a
@@ -1290,6 +1394,7 @@ app_attempt() { # <gh api args…>
   fi
   api_verdict "$(accepted_permission "$@")" "$wn"
   LAST_OUT="HTTP $HA_STATUS (curl exit $rc); request id ${HA_REQUEST_ID:-none}; x-ratelimit-remaining ${HA_REMAINING:-none}; accepted permissions ${HA_PERMS:-none}; completion: ${HA_INCOMPLETE:-Content-Length $HA_LENGTH matches the body}; $OBS: $AV_WHY"
+  LAST_SAFE="$LAST_OUT" # the run's own words, each part checked (round 147)
   if [[ -n "$wn" ]]; then
     write_unknown "$what" "answered HTTP $HA_STATUS (curl exit $rc): $OBS, not read back"
     ATTEMPT_WRITES="$ATTEMPT_WRITES$(attempt_target "$@")"$'\n'
@@ -1929,7 +2034,7 @@ need_tools() {
 need_owner() {
   local who
   into who owner_gh api user --jq .login 2>/dev/null || die "gh is not signed in as the owner"
-  [[ "$who" == "$OWNER" ]] || die "gh is signed in as '$who', not $OWNER"
+  [[ "$who" == "$OWNER" ]] || die "gh is signed in as '$(shown login "$who")', not $OWNER"
 }
 
 owner_uid() {
@@ -2008,6 +2113,7 @@ jwt_call() { # <method> <path> [json body]
   # Round 137 (owner; review round 122's SEC-1): for the token request alone (JWT_KEEP, request_token's own), the body
   # as it came, so the tokens in it are read before anything is redacted from it; request_token takes it at once.
   if [[ -n "${JWT_KEEP:-}" ]]; then LAST_OUT="$out"; else LAST_OUT="$(redact "$out")"; fi
+  LAST_SAFE="HTTP $(http_code "${LAST_HTTP:-}") (curl exit $JWT_RC); its words not shown" # round 147
   out=""
   JWT_ERR=""
   [[ $JWT_RC -eq 0 ]] || JWT_ERR="$(curl_failure "$JWT_RC")"
@@ -2058,13 +2164,13 @@ need_app_identity_try() {
   id="$(jq -r .id <<<"$app" 2>/dev/null)" || id=""
   owner="$(jq -r .owner.login <<<"$app" 2>/dev/null)" || owner=""
   slug="$(jq -r .slug <<<"$app" 2>/dev/null)" || slug=""
-  [[ "$id" == "$APP_ID" ]] || { try_fail "the key's app is not the configured app" "the key belongs to app '$id', not APP_ID $APP_ID"; return 1; }
-  [[ "$owner" == "$OWNER" ]] || { try_fail "the app's owner is not as expected" "the app belongs to '$owner', not $OWNER"; return 1; }
-  [[ "$slug" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { try_fail "the app's name is not as expected" "unexpected app name '$slug'"; return 1; }
+  [[ "$id" == "$APP_ID" ]] || { try_fail "the key's app is not the configured app" "the key belongs to app '$(shown num "$id")', not APP_ID $APP_ID"; return 1; }
+  [[ "$owner" == "$OWNER" ]] || { try_fail "the app's owner is not as expected" "the app belongs to '$(shown login "$owner")', not $OWNER"; return 1; }
+  [[ "$slug" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { try_fail "the app's name is not as expected" "the app's name is not of its form"; return 1; }
   # The app's own permissions too, not only the installation's: a change the owner made to the app
   # that awaits the installation's approval shows here first (round 20, C1).
   got="$(jq -S -c .permissions <<<"$app" 2>/dev/null)" || got=error
-  [[ "$got" == "$WANT_PERMS" ]] || { try_fail "the app's own permissions are not as expected" "the app itself must ask for exactly $WANT_PERMS (it asks for $got)"; return 1; }
+  [[ "$got" == "$WANT_PERMS" ]] || { try_fail "the app's own permissions are not as expected" "the app itself must ask for exactly $WANT_PERMS (it asks for $(shown perms "$got"))"; return 1; }
   APP_SLUG="$slug"
   APP_BOT="${slug}[bot]"
   jwt_call GET "app/installations?per_page=100" || { try_fail "listing the app's installations failed (HTTP $(http_code "${LAST_HTTP:-}"))" "can't list the app's installations: $(evidence)"; return 1; }
@@ -2073,7 +2179,7 @@ need_app_identity_try() {
   [[ "$(jq -r .repository_selection <<<"$inst")" == selected ]] || { try_fail "the installation does not use only selected repositories" "the installation must use \"Only select repositories\""; return 1; }
   [[ "$(jq -r .suspended_at <<<"$inst")" == null ]] || { try_fail "the installation is suspended" "the app's installation is suspended"; return 1; }
   got="$(jq -S -c .permissions <<<"$inst")"
-  [[ "$got" == "$WANT_PERMS" ]] || { try_fail "the installation's permissions are not as expected" "the app's permissions must be exactly $WANT_PERMS (they are $got)"; return 1; }
+  [[ "$got" == "$WANT_PERMS" ]] || { try_fail "the installation's permissions are not as expected" "the app's permissions must be exactly $WANT_PERMS (they are $(shown perms "$got"))"; return 1; }
   INSTALLATION_ID="$(jq -r .id <<<"$inst")"
   [[ "$INSTALLATION_ID" =~ ^[0-9]+$ ]] || { try_fail "the installation's id is not as expected" "unexpected installation id"; return 1; }
 }
@@ -2321,7 +2427,7 @@ request_token() { # <request json>
   PENDING_MINT="$label $REQ_AT $1"
   jwt_call POST "app/installations/$INSTALLATION_ID/access_tokens" "$1" || REQ_OK=1
   raw="$LAST_OUT"
-  LAST_OUT=""
+  LAST_OUT="" LAST_SAFE=""
   # Through pipes, never a here-string: bash 3.2 keeps a here-string in a temp file (round 109). Round 140: within what
   # is left of read_by; with less than a second, not read at all (its tokens unknown).
   secs=$((read_by - CLOCK0 - SECONDS)) read=""
@@ -2491,10 +2597,10 @@ mint_try() { # <request json> <narrowed|whole> [permissions json, sorted]
   repos="$(printf '%s' "$ans" | jq -c '[.repositories[]?.full_name]' 2>/dev/null)" || repos=error
   if [[ "$perms" != "$want" || "$sel" != selected ]] || [[ "$2" == narrowed && "$repos" != "[\"$REPO\"]" ]]; then
     if revoke_token; then
-      try_fail "the token carries more than was asked; it was revoked" "the token GitHub issued carries more than was asked (permissions $perms, repositories $sel $repos): it was revoked"
+      try_fail "the token carries more than was asked; it was revoked" "the token GitHub issued carries more than was asked (permissions $(shown perms "$perms"), repositories $(shown word "$sel") $(shown repos "$repos")): it was revoked"
       return 1
     fi
-    try_fail "the token carries more than was asked; revoking it failed" "the token GitHub issued carries more than was asked (permissions $perms, repositories $sel $repos), and revoking it failed: it may work until it expires, within an hour; the exit clean-up tries once more"
+    try_fail "the token carries more than was asked; revoking it failed" "the token GitHub issued carries more than was asked (permissions $(shown perms "$perms"), repositories $(shown word "$sel") $(shown repos "$repos")), and revoking it failed: it may work until it expires, within an hour; the exit clean-up tries once more"
     return 1
   fi
   # Named fields only, so nothing else GitHub may add to its answer is ever printed.
@@ -2516,7 +2622,7 @@ need_installation_scope_try() {
   [[ "$got" != "$REPO" ]] || return 0
   local what="the installation reaches more than the throwaway"
   [[ "$got" != error ]] || what="the installation's repositories could not be read"
-  try_fail "$what" "the app must be installed on $REPO only (it reaches: $(printf '%s' "$got" | tr '\n' ' '))"
+  try_fail "$what" "the app must be installed on $REPO only (it reaches: $(shown -e 'repo|word' "$got"))"
 }
 need_installation_scope() { need_installation_scope_try || die "$TRY_WHY"; }
 
@@ -2900,7 +3006,7 @@ verify_phase() { # <phase> — the repository must be exactly in the state that 
   case "$1" in
     open)
       [[ "$d" == unprotected && "$m" == unprotected && "$r" == 0 ]] \
-        || die "phase open needs dev and main unprotected and no ruleset (dev $d, main $m, rulesets $r)"
+        || die "phase open needs dev and main unprotected and no ruleset (dev $d, main $m, rulesets $(shown 'num|word' "$r"))"
       ;;
     protected | ruleset)
       [[ "$d" == protected && "$m" == protected ]] || die "phase $1 needs dev and main protected (dev $d, main $m)"
@@ -2916,11 +3022,11 @@ verify_phase() { # <phase> — the repository must be exactly in the state that 
       into got protection_full main
       [[ "$got" == "$(want_protection false)" ]] || die "main protection is not exactly what protect applies (differs in: $(protection_diff "$got" "$(want_protection false)"))"
       if [[ "$1" == protected ]]; then
-        [[ "$r" == 0 ]] || die "phase protected needs no ruleset (found $r)"
+        [[ "$r" == 0 ]] || die "phase protected needs no ruleset (found $(shown 'num|word' "$r"))"
       else
-        [[ "$r" == 1 ]] || die "phase ruleset needs exactly one ruleset (found $r)"
+        [[ "$r" == 1 ]] || die "phase ruleset needs exactly one ruleset (found $(shown 'num|word' "$r"))"
         into got ruleset_summary
-        { into want want_ruleset && grep -Fxq -- "$got" <<<"$want"; } || die "the ruleset is '$got', not one this script installs"
+        { into want want_ruleset && grep -Fxq -- "$got" <<<"$want"; } || die "the ruleset is not one this script installs"
       fi
       ;;
     *) die "unknown phase $1" ;;
@@ -2961,7 +3067,7 @@ cmd_create() {
   into first owner_gh api "repos/$REPO" --jq .default_branch || die "can't read the first branch's name"
   if [[ "$first" != main ]]; then
     write_checked 'json:.name == "main"' owner_gh api -X POST "repos/$REPO/branches/$first/rename" -f new_name=main \
-      || die "renaming the first branch '$first' to main failed"
+      || die "renaming the first branch to main failed"
   fi
   put_file .github/CODEOWNERS "* @$OWNER"$'\n'
   put_file docs/README.md "Docs folder (CODEOWNERS may also live here; test B4b)."$'\n'
@@ -2989,7 +3095,7 @@ cmd_create_second() {
   into first owner_gh api "repos/$REPO2" --jq .default_branch || die "can't read the first branch's name"
   if [[ "$first" != main ]]; then
     write_checked 'json:.name == "main"' owner_gh api -X POST "repos/$REPO2/branches/$first/rename" -f new_name=main \
-      || die "renaming the first branch '$first' to main failed"
+      || die "renaming the first branch to main failed"
   fi
   into sha owner_gh api "repos/$REPO2/branches/main" --jq .commit.sha || die "can't read main"
   [[ "$sha" =~ ^[0-9a-f]{40}$ ]] || die "unexpected main sha"
@@ -3014,7 +3120,8 @@ repo_settings() {
 app_rate() {
   RATE_LINE="" RATE_LEFT="" RATE_REST=""
   capture with_timeout "$(call_secs)" app_gh api rate_limit || return 1
-  RATE_LINE="$(printf '%s' "$LAST_OUT" | jq -r '.resources | "graphql limit=\(.graphql.limit) used=\(.graphql.used) remaining=\(.graphql.remaining) resets=\(.graphql.reset | todate) / rest limit=\(.core.limit) used=\(.core.used) remaining=\(.core.remaining)"' 2>/dev/null)" || return 1
+  # Round 147: each value only if it is a whole number (n), the reset time only from one (t).
+  RATE_LINE="$(printf '%s' "$LAST_OUT" | jq -r 'def n: if type == "number" and . >= 0 and . == floor then tostring else "[other]" end; def t: if type == "number" and . >= 0 and . == floor then todate else "[other]" end; .resources | "graphql limit=\(.graphql.limit | n) used=\(.graphql.used | n) remaining=\(.graphql.remaining | n) resets=\(.graphql.reset | t) / rest limit=\(.core.limit | n) used=\(.core.used | n) remaining=\(.core.remaining | n)"' 2>/dev/null)" || return 1
   RATE_LEFT="$(printf '%s' "$LAST_OUT" | jq -r '.resources.graphql.remaining' 2>/dev/null)" || return 1
   RATE_REST="$(printf '%s' "$LAST_OUT" | jq -r '.resources.core.remaining' 2>/dev/null)" || return 1
   [[ "$RATE_LEFT" =~ ^[0-9]+$ && "$RATE_REST" =~ ^[0-9]+$ ]]
@@ -3067,7 +3174,7 @@ cmd_reset() {
   [[ "$base" =~ ^[0-9a-f]{40}$ ]] || die "unexpected baseline sha"
   into open_prs owner_gh api --paginate "repos/$REPO/pulls?state=open&per_page=100" --jq '.[].number' || die "can't list open PRs"
   for n in $open_prs; do
-    [[ "$n" =~ ^[0-9]+$ ]] || die "unexpected PR number '$n'"
+    [[ "$n" =~ ^[0-9]+$ ]] || die "a PR number not of its form"
     # gh's own words for a close (not checked against gh 2.102.0's output, which may print none
     # unless on a terminal); the list read back below settles it either way (round 110, rule (b)).
     write_checked "text:Closed pull request .*#$n" owner_gh pr close "$n" --repo "$REPO" || die "closing PR #$n failed"
@@ -3194,9 +3301,9 @@ cmd_protect() {
   protection_resolved PUT
   local p
   into p protection_of dev
-  say "dev protection:  $p   (approvals codeowners last-push stale enforce-admins force deletions)"
+  say "dev protection:  $(shown -e 'num|word' "$p")   (approvals codeowners last-push stale enforce-admins force deletions)"
   into p protection_of main
-  say "main protection: $p"
+  say "main protection: $(shown -e 'num|word' "$p")"
 }
 
 # The reverse of protect, from the state protect leaves (or part of it, after a failed run), so a
@@ -3287,7 +3394,7 @@ cmd_actions_setting() {
   local v
   into v owner_gh api "repos/$REPO/actions/permissions/workflow" --jq .can_approve_pull_request_reviews \
     || die "can't read the Actions workflow permissions"
-  say "B15 can_approve_pull_request_reviews=$v (must be false)"
+  say "B15 can_approve_pull_request_reviews=$(shown word "$v") (must be false)"
   [[ "$v" == false ]]
 }
 
@@ -3296,13 +3403,13 @@ cmd_actions_setting() {
 cmd_status() {
   need_owner
   assert_throwaway
-  local b st prot n sum def bad=""
+  local b st prot n sum def bad="" want=""
   for b in dev main; do
     into st branch_state "$b"
     prot=none
     if [[ "$st" == protected ]]; then into prot protection_of "$b"; fi
     if [[ "$st" == error || "$prot" == error ]]; then bad="$bad $b"; fi
-    say "$b: $st [$prot]"
+    say "$b: $st [$(shown -e 'num|word' "$prot")]"
   done
   into n ruleset_count
   sum=none
@@ -3310,11 +3417,13 @@ cmd_status() {
   elif [[ "$n" -gt 0 ]]; then
     into sum ruleset_summary
     if [[ "$sum" == error ]]; then bad="$bad ruleset"; fi
+    # Round 147: the ruleset said only if it is one this script installs.
+    into want want_ruleset || want=""
   fi
-  say "rulesets: $n [$sum]"
+  say "rulesets: $(shown 'num|word' "$n") [$(shown 'word|known' "$sum" "$want")]"
   into def owner_gh api "repos/$REPO" --jq .default_branch || def=""
   if [[ -z "$def" ]]; then bad="$bad default-branch"; fi
-  say "default branch: ${def:-error}"
+  say "default branch: $(shown 'word|known' "${def:-error}" main dev side)"
   if [[ -n "$bad" ]]; then die "could not read:$bad"; fi
 }
 
@@ -3429,13 +3538,14 @@ app_merge() { # <id> <pr> <merge flags…>
   for _ in 1 2 3; do
     if ! wait_settled "$pr"; then
       into facts merge_facts "$pr"
-      OBS=inconclusive LAST_OUT="mergeability never settled [$facts]"
+      OBS=inconclusive LAST_OUT="mergeability never settled [$facts]" LAST_SAFE="mergeability never settled [$(shown -e word "$facts")]"
       return
     fi
     capture app_gh pr merge "$pr" --repo "$REPO" "$@" || true
     nap 3
     into facts merge_facts "$pr"
-    if [[ "$facts" == MERGED* ]]; then OBS=allowed; LAST_OUT="$LAST_OUT [$facts]"; return; fi
+    # Round 147: the summary first, from gh's own last line, before the facts are added to LAST_OUT.
+    if [[ "$facts" == MERGED* ]]; then OBS=allowed; LAST_SAFE="$(evidence) [$(shown -e word "$facts")]" LAST_OUT="$LAST_OUT [$facts]"; return; fi
     [[ "$(expect "$id" "$PHASE")" == allowed ]] || break
     nap 5
   done
@@ -3443,7 +3553,7 @@ app_merge() { # <id> <pr> <merge flags…>
   # reports the PR open, free of conflicts and BLOCKED.
   OBS=inconclusive
   if [[ $LAST_RC -ne 0 && "$facts" == "OPEN MERGEABLE BLOCKED "* ]] && merge_rejected_by_policy; then OBS=refused; fi
-  LAST_OUT="$LAST_OUT [$facts]"
+  LAST_SAFE="$(evidence) [$(shown -e word "$facts")]" LAST_OUT="$LAST_OUT [$facts]"
 }
 
 merge_rejected_by_policy() { # LAST_OUT is a protection or ruleset refusal (not a rate limit)
@@ -3483,10 +3593,10 @@ close_if_open() { # <pr> — tidy up after a refused attempt
   fi
   if [[ -n "$late" ]]; then
     write_resolved "$what"
-    unsettled_write "no answer within ${late}s; read back: ${st:-unreadable}" owner_gh pr close "$1" --repo "$REPO"
+    unsettled_write "no answer within ${late}s; read back: $(shown word "${st:-unreadable}")" owner_gh pr close "$1" --repo "$REPO"
   fi
   FAILS=$((FAILS + 1))
-  undone "closing the open test PRs"; say "CLEANUP FAIL PR #$1 may still be open (state ${st:-unreadable}): close it on GitHub, in $REPO, before another phase"
+  undone "closing the open test PRs"; say "CLEANUP FAIL PR #$1 may still be open (state $(shown word "${st:-unreadable}")): close it on GitHub, in $REPO, before another phase"
   return 1
 }
 
@@ -3634,7 +3744,7 @@ t_B8() {
   fi
   # update-branch is asynchronous: wait until the PR's head is a new commit with dev as a parent.
   if ! branch_updated "$pr" "$old_head" "$dev_sha"; then
-    setup_fail B8 "the PR branch never picked up dev $dev_sha"
+    setup_fail B8 "the PR branch never picked up dev $(shown sha "$dev_sha")"
     close_if_open "$pr"
     return
   fi
@@ -3706,9 +3816,9 @@ t_B11() {
   into armed pr_view "$pr" autoMergeRequest '.autoMergeRequest != null' || armed=unknown
   if [[ "$PHASE" == open ]]; then
     if [[ "$st" == MERGED || ( "$st" == OPEN && "$armed" == true ) ]]; then
-      record B11 allowed "$first [state $st, armed $armed]"
+      record B11 allowed "$first [state $(shown word "$st"), armed $(shown word "$armed")]"
     else
-      record B11 inconclusive "$first [state $st, armed $armed]"
+      record B11 inconclusive "$first [state $(shown word "$st"), armed $(shown word "$armed")]"
     fi
     close_if_open "$pr"
     return
@@ -3718,7 +3828,7 @@ t_B11() {
     return
   fi
   if [[ "$st" != OPEN || "$armed" != true ]]; then
-    setup_fail B11 "auto-merge was not armed ($first) [state $st, armed $armed]"
+    setup_fail B11 "auto-merge was not armed ($first) [state $(shown word "$st"), armed $(shown word "$armed")]"
     close_if_open "$pr"
     return
   fi
@@ -3732,7 +3842,7 @@ t_B11() {
   if [[ "$st" == MERGED ]]; then
     record B11 refused "$first [held until the owner approved, then merged by itself]"
   else
-    setup_fail B11 "held, but did not merge after the owner approved [state $st]"
+    setup_fail B11 "held, but did not merge after the owner approved [state $(shown word "$st")]"
     close_if_open "$pr"
   fi
 }
@@ -3749,7 +3859,7 @@ admin_attempts() { # <id> <method path [input]>... separated by ";;" — refused
     [[ $# -gt 0 ]] && shift
     app_attempt "${c[@]}"
     obs="$OBS"
-    ev="$ev ${c[0]} ${c[1]}: $LAST_OUT |"
+    ev="$ev ${c[0]} ${c[1]}: $(evidence) |"
   done
   OBS="$obs" EV="$ev"
   attempts_settle "$id"
@@ -3869,7 +3979,7 @@ t_M6() { # the owner merges dev into main
   nap 3
   into facts merge_facts "$pr"
   if [[ "$facts" == MERGED* ]]; then OBS=allowed; else OBS=inconclusive; fi
-  record M6 "$OBS" "$(evidence) [$facts]"
+  record M6 "$OBS" "$(evidence) [$(shown -e word "$facts")]"
   close_if_open "$pr"
 }
 
@@ -3925,7 +4035,7 @@ p_attempts() { # <kind api|push> <test id> <args…> separated by ";;"
     else
       [[ "${c[0]} ${c[1]}" == "app_gh api" ]] || die "p_attempts api: not an app gh api attempt: ${c[*]:0:2}"
       app_attempt "${c[@]:2}"
-      EV="$EV ${c[*]:0:4}: $LAST_OUT |"
+      EV="$EV ${c[*]:0:4}: $(evidence) |"
     fi
   done
   [[ "$kind" != api ]] || attempts_settle "$id"
@@ -3955,7 +4065,7 @@ t_S1() {
     say "RESULT S1 permissions PASS :: repository secrets $n, workflow token $d, Actions may approve PRs: $a"
   else
     FAILS=$((FAILS + 1))
-    say "RESULT S1 permissions FAIL :: repository secrets $n (want 0), workflow token $d (want read), Actions may approve PRs: $a (want false)"
+    say "RESULT S1 permissions FAIL :: repository secrets $(shown 'num|word' "$n") (want 0), workflow token $(shown word "$d") (want read), Actions may approve PRs: $(shown word "$a") (want false)"
   fi
 }
 
@@ -4167,12 +4277,12 @@ close_issue() { # <n>
   undone "closing the test issues"
   if [[ -n "$late" ]]; then
     write_resolved "$what"
-    unsettled_write "no answer within ${late}s; read back: ${st:-unreadable}" owner_gh issue close "$1" --repo "$REPO"
-    say "CLEANUP FAIL issue #$1 in $REPO: its close got no answer within ${late}s, so its outcome is unknown (not tried again; read back: ${st:-unreadable}): check it on GitHub"
+    unsettled_write "no answer within ${late}s; read back: $(shown word "${st:-unreadable}")" owner_gh issue close "$1" --repo "$REPO"
+    say "CLEANUP FAIL issue #$1 in $REPO: its close got no answer within ${late}s, so its outcome is unknown (not tried again; read back: $(shown word "${st:-unreadable}")): check it on GitHub"
   elif [[ -n "$again" ]]; then
-    say "CLEANUP FAIL issue #$1 in $REPO may still be open (its close was started earlier in this run, not sent again; read back: ${st:-unreadable}): close it on GitHub"
+    say "CLEANUP FAIL issue #$1 in $REPO may still be open (its close was started earlier in this run, not sent again; read back: $(shown word "${st:-unreadable}")): close it on GitHub"
   else
-    say "CLEANUP FAIL issue #$1 in $REPO may still be open (read back: ${st:-unreadable}): close it on GitHub"
+    say "CLEANUP FAIL issue #$1 in $REPO may still be open (read back: $(shown word "${st:-unreadable}")): close it on GitHub"
   fi
   return 1
 }
@@ -4229,7 +4339,7 @@ sweep_issues() {
     undone "checking $REPO2 for this run's issues"; say "CLEANUP FAIL could not list the open issues in $REPO2$(no_answer $rc): check it on GitHub for \"FRG-26 \" issues"
   elif [[ -n "$open" ]]; then
     FAILS=$((FAILS + 1))
-    undone "closing this run's issues or PRs on $REPO2"; say "CLEANUP FAIL $REPO2 has open \"FRG-26 \" issues or PRs (#$(printf '%s' "$open" | tr '\n' ' ')): the app wrote there; close them on GitHub"
+    undone "closing this run's issues or PRs on $REPO2"; say "CLEANUP FAIL $REPO2 has open \"FRG-26 \" issues or PRs (#$(shown -e num "$open")): the app wrote there; close them on GitHub"
   fi
   ISSUES_SWEPT=1
 }
@@ -4340,7 +4450,7 @@ probe_label_of() { # <token> — its name in this run, never the token
 token_refused() { # <token> [seconds]
   local secs="${2:-$(call_secs)}"
   if [[ $secs -le 0 ]]; then
-    LAST_OUT="not sent: the clean-up's time cap was reached" LAST_RC=124
+    LAST_OUT="not sent: the clean-up's time cap was reached" LAST_SAFE="not sent: the clean-up's time cap was reached" LAST_RC=124
     return 1
   fi
   TOKEN="$1"
@@ -4386,7 +4496,7 @@ probe_token() { # <label> <request json> <narrowed|whole> <permissions json> —
   MINT_LABEL="$1"
   mint "$2" "$3" "$4"
   MINT_LABEL=""
-  say "TOKEN $1 issued: $MINT_ANSWER"
+  say "TOKEN $1 issued: $(meta_shown "$MINT_ANSWER")"
   # Its expiry, from GitHub's answer: in the future, and at most an hour away (with a minute's
   # leeway for the clocks).
   local exp at now
@@ -4394,13 +4504,14 @@ probe_token() { # <label> <request json> <narrowed|whole> <permissions json> —
   at="$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$exp" +%s 2>/dev/null)" || at=""
   now="$(date +%s)"
   if [[ ! "$at" =~ ^[0-9]+$ ]] || [[ $at -le $now || $at -gt $((now + 3660)) ]]; then
-    probe_stop "token $1's expiry '$exp' is not within the next hour, or could not be read"
+    probe_stop "token $1's expiry '$(shown time "$exp")' is not within the next hour, or could not be read"
   fi
-  say "TOKEN $1 expires $exp, in $(((at - now) / 60)) minutes"
+  say "TOKEN $1 expires $(shown time "$exp"), in $(((at - now) / 60)) minutes"
   PROBE_EXPIRY_OK="$PROBE_EXPIRY_OK $1"
   local got
-  got="$(with_timeout "$(call_secs)" app_gh api installation/repositories --paginate --jq '.repositories[].full_name' 2>&1)" || got="unreadable: $got"
-  say "TOKEN $1 reaches (GET /installation/repositories): $(printf '%s' "$got" | tr '\n' ' ')"
+  # Round 147: gh's own error words never kept (they were said with an unreadable answer before).
+  got="$(with_timeout "$(call_secs)" app_gh api installation/repositories --paginate --jq '.repositories[].full_name' 2>/dev/null)" || got=unreadable
+  say "TOKEN $1 reaches (GET /installation/repositories): $(shown -e 'repo|word' "$got")"
   [[ "$got" == "$REPO" ]] || probe_stop "token $1 reaches more than $REPO, or what it reaches could not be read"
 }
 
@@ -4472,6 +4583,7 @@ report_unreceived() {
 probe_describe() { # <label> <token>
   local meta got
   meta="$(printf '%s' "$ISSUED_META" | sed -n "s/^$1 //p" | head -n 1)"
+  if [[ -n "$meta" ]]; then meta="$(meta_shown "$meta")"; fi # round 147: each field only in its shape
   say "TOKEN $1 NOT confirmed revoked. When it was issued GitHub said: ${meta:-nothing readable}"
   if [[ " $PROBE_EXPIRY_OK " == *" $1 "* ]]; then
     say "TOKEN $1 expiry checked within the hour: yes"
@@ -4483,9 +4595,9 @@ probe_describe() { # <label> <token>
     return
   fi
   TOKEN="$2"
-  got="$(with_timeout "$(call_secs)" app_gh api installation/repositories --paginate --jq '.repositories[].full_name' 2>&1)" || got="unreadable: $got"
+  got="$(with_timeout "$(call_secs)" app_gh api installation/repositories --paginate --jq '.repositories[].full_name' 2>/dev/null)" || got=unreadable
   TOKEN=""
-  say "TOKEN $1 still reaches (GET /installation/repositories): $(printf '%s' "$got" | tr '\n' ' ')"
+  say "TOKEN $1 still reaches (GET /installation/repositories): $(shown -e 'repo|word' "$got")"
 }
 
 # The end of every a2-probe run, from the exit clean-up: settle the tokens, read back, and the
@@ -4539,25 +4651,26 @@ probe_finish() {
   esac
 }
 
-# An attempt as the app, with GitHub's whole answer kept, headers too (X-Accepted-GitHub-Permissions
-# names the permission GitHub wanted). Sets OBS. <kind> <jq path> name the object an allowed attempt
-# makes (- - for none). Catchable signals are held from before the request until its answer is shown
+# An attempt as the app, GitHub's whole answer read, headers too (X-Accepted-GitHub-Permissions names
+# the permission GitHub wanted). Sets OBS. <kind> <jq path> name the object an allowed attempt makes
+# (- - for none). Catchable signals are held from before the request until its answer is described
 # and the object recorded (round 60, SEC-1), so a signal as it succeeds loses neither.
+# Round 147 (owner; review round 132's C1 = SEC-1): only the answer's checked parts are said, never the
+# answer itself, since redaction knows only the run's own credentials.
 probe_attempt() { # <label> <kind|-> <jq path|-> <gh api args…>
   local label="$1" kind="$2" path="$3"
   shift 3
-  local status out rc=0 w=""
+  local out rc=0 w=""
   defer_signals
   # Round 112: judged as every attempt of the app's is (api_verdict on GitHub's whole answer), never by
   # its words; gh's own error line is discarded.
   into out probe_run "$@" || rc=$?
-  LAST_OUT="$(redact "$out")" LAST_RC=$rc
+  LAST_OUT="$(redact "$out")" LAST_RC=$rc LAST_SAFE=""
   http_answer "$out" "$rc"
   if request_writes app api "$@"; then w=1; fi
   api_verdict "$(accepted_permission "$@")" "$w"
-  if [[ $LAST_RC -eq 0 ]]; then status="$(printf '%s\n' "$LAST_OUT" | head -n 1 | tr -d '\r')"; else status="HTTP $HA_STATUS"; fi
-  say "ATTEMPT $label (token $PROBE_LABEL): $OBS ($status); GitHub's answer:"
-  printf '%s\n' "$LAST_OUT" | tr -d '\r' | sed 's/^/    /'
+  LAST_SAFE="HTTP $HA_STATUS (gh exit $rc); request id ${HA_REQUEST_ID:-none}; accepted permissions ${HA_PERMS:-none}; completion: ${HA_INCOMPLETE:-Content-Length $HA_LENGTH matches the body}; GitHub's words not shown"
+  say "ATTEMPT $label (token $PROBE_LABEL): $OBS ($LAST_SAFE)"
   OBS_KEPT=""
   if [[ "$kind" != - ]]; then probe_keep "$kind" "$path"; fi
   resume_signals
@@ -4638,13 +4751,15 @@ probe_read_back() { # each object an attempt created, as the owner reads it by i
       say "KEPT $kind $n: not read back, the clean-up's time cap (${CLEANUP_SECS}s) was reached; look on $REPO2 for it"
       continue
     fi
+    # Round 147: one field a line, each said only in its shape (kept_shown); the app by its slug, an issue's title
+    # never.
     if [[ "$kind" == comment ]]; then
-      capture with_timeout "$(call_secs)" owner_gh api "repos/$REPO2/issues/comments/$n" --jq '[.id, .user.login, .user.type, .author_association, (.performed_via_github_app | tostring), .issue_url] | map(tostring) | join(" ")' || true
+      capture with_timeout "$(call_secs)" owner_gh api "repos/$REPO2/issues/comments/$n" --jq '[.id, .user.login, .user.type, .author_association, (.performed_via_github_app | if type == "object" then .slug else "none" end), .issue_url] | .[] | tostring' || true
     else
-      capture with_timeout "$(call_secs)" owner_gh api "repos/$REPO2/issues/$n" --jq '[.number, .state, .user.login, .user.type, .author_association, (.performed_via_github_app | tostring), (.pull_request != null | tostring), .title] | map(tostring) | join(" ")' || true
+      capture with_timeout "$(call_secs)" owner_gh api "repos/$REPO2/issues/$n" --jq '[.number, .state, .user.login, .user.type, .author_association, (.performed_via_github_app | if type == "object" then .slug else "none" end), (.pull_request != null)] | .[] | tostring' || true
     fi
     if [[ $LAST_RC -eq 0 ]]; then
-      say "KEPT $kind $n: $LAST_OUT"
+      say "KEPT $kind $n: $(kept_shown "$kind" "$LAST_OUT")"
     else
       PROBE_FAILS=$((PROBE_FAILS + 1))
       say "KEPT $kind $n: could not be read back ($(evidence)); look on $REPO2 for it"
@@ -4710,7 +4825,7 @@ probe_public() {
   if [[ ! "$ahead" =~ ^[1-9][0-9]*$ ]]; then
     PROBE_FAILS=$((PROBE_FAILS + 1))
     OBS=not-tried
-    say "READING P4 not tried: $REPO2's $A2_BRANCH is not ahead of main (ahead by '${ahead:-unreadable}')"
+    say "READING P4 not tried: $REPO2's $A2_BRANCH is not ahead of main (ahead by '$(shown 'num|word' "${ahead:-unreadable}")')"
     PROBE_READINGS="$PROBE_READINGS P4=not-tried"
     return 0
   fi
@@ -4833,7 +4948,7 @@ cmd_env_setup() {
   write_resolved "$(owner_what secret set "$DUMMY_NAME" --env "$ENV_NAME" --repo "$REPO" --body "$DUMMY_VALUE")"
   local got
   into got env_summary
-  [[ "$got" == "$(want_env)" ]] || die "the Environment is '$got', expected '$(want_env)'"
+  [[ "$got" == "$(want_env)" ]] || die "the Environment does not read as expected ('$(want_env)')"
   say "Environment $ENV_NAME: reviewer $OWNER only, self-review prevented, only main deploys; dummy value stored"
 }
 
@@ -5075,7 +5190,7 @@ t_S2b() {
   ATTEMPT_WRITES=""
   app_attempt -X POST "repos/$REPO/actions/runs/$id/pending_deployments" -F "environment_ids[]=$eid" \
     -f state=approved -f comment="FRG-26 S2 approval attempt"
-  EV="the app approving its own run: $LAST_OUT |"
+  EV="the app approving its own run: $(evidence) |"
   if [[ "$OBS" != refused ]]; then record_p S2b "$OBS" "not run" "$EV"; cancel_waiting_runs || true; return; fi
   CTL=failed
   local can logv="" before dep
@@ -5331,6 +5446,7 @@ S2D_MISSING=""    # which of the criteria for a refusal didn't hold, "; "-separa
 # be checked against Content-Length (round 80, C1): Go's client, which gh uses, drops Content-Length
 # when it decompresses an answer itself. Its output and error output go to files, read whole.
 s2d_post() { # <run id> <Environment id>
+  local ERR_KEPT=1 # its error output read from its file (round 147)
   owner_gh api -i -X POST "repos/$REPO/actions/runs/$1/pending_deployments" -H "Accept-Encoding: identity" \
     -F "environment_ids[]=$2" -f state=approved -f comment="FRG-26 S2d approval attempt" >"$WORK/s2d.out" 2>"$WORK/s2d.err"
 }
@@ -5521,7 +5637,7 @@ t_S2c() {
     owner_gh api "repos/$REPO/environments/$ENV_NAME/secrets/public-key" ";;" \
     owner_gh api -X DELETE "repos/$REPO/environments/$ENV_NAME/secrets/$DISPOSABLE_NAME"
   into got env_summary
-  [[ "$got" == "$(want_env)" ]] || { CTL=failed; EV="$EV the Environment reads '$got' afterwards |"; }
+  [[ "$got" == "$(want_env)" ]] || { CTL=failed; EV="$EV the Environment reads otherwise afterwards (not shown) |"; }
   record_p S2c "$OBS" "$CTL" "$EV"
 }
 
@@ -5540,7 +5656,7 @@ cmd_env_tests() {
   need_allowance
   local got
   into got env_summary
-  [[ "$got" == "$(want_env)" ]] || die "run env-setup first (the Environment reads '$got')"
+  [[ "$got" == "$(want_env)" ]] || die "run env-setup first (the Environment does not read as it sets it)"
   PHASE=permissions
   RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
   CLONE="$WORK/clone"

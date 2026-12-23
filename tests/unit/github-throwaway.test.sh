@@ -3824,6 +3824,163 @@ test_a_cut_answer_s_report_leaves_out_a_token_already_the_run_s() {
   assert_not_contains "$out" "any token in it beyond those recovered here" "every token past those recovered called unknown"
 }
 
+# Round 147 (owner, 2026-12-23; review round 132's C1 = SEC-1: "Fix: never print their words", then "One rule
+# everywhere"): GitHub's and git's words are never printed, since redaction knows only the run's own credentials; a
+# value read from an answer is printed only in its expected shape, else as [other]. Here a credential the run does not
+# know (unknown_cred) sits in GitHub's answers.
+unknown_cred() { printf 'pw-%s_unknown' "$(printf 'Q%.0s' $(seq 1 12))"; }
+
+# evidence() gives the run's own summary of the last answer, else only its status and the HTTP code gh's last line
+# names.
+test_evidence_never_shows_an_answer_s_words() {
+  load
+  local sec out
+  sec="$(unknown_cred)"
+  LAST_SAFE="" LAST_RC=1 LAST_OUT="remote: password=$sec
+gh: Not Found (HTTP 404)"
+  out="$(evidence)"
+  assert_not_contains "$out" "$sec" "an unknown credential shown"
+  assert_eq "$out" "status 1, HTTP 404; its words not shown" "a failed gh call"
+  LAST_RC=0 LAST_OUT="$sec"
+  assert_eq "$(evidence)" "status 0; its words not shown" "an answer naming no HTTP code"
+  LAST_SAFE="HTTP 403 (curl exit 0); request id none" LAST_OUT="$sec"
+  assert_eq "$(evidence)" "HTTP 403 (curl exit 0); request id none" "the run's own summary"
+}
+
+# Every line that sets LAST_OUT sets LAST_SAFE too (on it or the next), so evidence() never gives an earlier answer's
+# summary for a later one; and no message prints LAST_OUT itself.
+test_last_out_always_has_its_summary_and_is_never_printed() {
+  local bad
+  bad="$(awk 'pend != "" { if ($0 !~ /LAST_SAFE=/) print pend; pend = "" }
+    /^[[:space:]]*#/ { next }
+    /LAST_OUT=/ && !/LAST_SAFE=/ { pend = NR ": " $0 }
+    END { if (pend != "") print pend }' "$GT")"
+  assert_eq "$bad" "" "LAST_OUT set without LAST_SAFE"
+  bad="$(grep -n -E '(say|die|probe_stop|setup_fail|try_fail|record|record_p) .*[$]LAST_OUT|(EV|ev)=.*[$]LAST_OUT|"[$]LAST_OUT" [|] tr -d .{4} [|] sed' "$GT" | grep -v -E '^[0-9]+:[[:space:]]*#' | grep -v -E '_shown "[$]kind" "[$]LAST_OUT"')"
+  assert_eq "$bad" "" "LAST_OUT printed"
+}
+
+# A probe attempt says its verdict and the checked parts of GitHub's answer (its status, request id, accepted
+# permissions, completion), never the answer itself.
+test_a_probe_attempt_never_shows_github_s_words() {
+  load
+  local sec out body
+  sec="$(unknown_cred)"
+  body="{\"message\":\"Resource not accessible by integration\",\"x\":\"$sec\"}"
+  PROBE_STUB="$(printf 'HTTP/2.0 403 Forbidden\r\nX-GitHub-Request-Id: ABCD:1234:5678:9ABC:DEF0\r\nX-RateLimit-Remaining: 4999\r\nX-RateLimit-Resource: core\r\nX-Accepted-GitHub-Permissions: issues=write\r\nContent-Length: %s\r\n\r\n%s' "${#body}" "$body")"
+  probe_run() { printf '%s' "$PROBE_STUB"; return 1; }
+  PROBE_LABEL=P9
+  out="$(probe_attempt P9 - - -X POST "repos/$REPO2/issues" -f title=x 2>&1)"
+  assert_not_contains "$out" "$sec" "an unknown credential shown"
+  assert_not_contains "$out" "Resource not accessible" "GitHub's words shown"
+  assert_contains "$out" "ATTEMPT P9 (token P9): "
+  assert_contains "$out" "HTTP 403"
+  assert_contains "$out" "request id ABCD:1234:5678:9ABC:DEF0"
+  assert_contains "$out" "accepted permissions issues=write"
+}
+
+# Values read from GitHub, each in a message: printed only in their expected shape.
+test_values_from_github_print_only_in_their_shape() {
+  load
+  local sec out
+  sec="$(unknown_cred)" SEC="$sec"
+  # gh signed in as someone not expected.
+  owner_gh() { printf '%s\n' "$SEC"; }
+  out="$(need_owner 2>&1)"
+  assert_not_contains "$out" "$sec" "need_owner"
+  assert_contains "$out" "gh is signed in as '[other]'"
+  # The app's allowance, a value not a number.
+  app_gh() { printf '{"resources":{"core":{"limit":5000,"used":"%s","remaining":4988,"reset":1792540800},"graphql":{"limit":5000,"used":0,"remaining":5000,"reset":1792540800}}}' "$SEC"; }
+  app_rate || _t_fail "an allowance with its numbers left was not read"
+  assert_not_contains "$RATE_LINE" "$sec" "the allowance"
+  assert_contains "$RATE_LINE" "rest limit=5000 used=[other] remaining=4988"
+  # S1, each read answered with it.
+  FAILS=0
+  out="$(t_S1 2>&1)"
+  assert_not_contains "$out" "$sec" "S1"
+  assert_contains "$out" "repository secrets [other] (want 0), workflow token [other] (want read), Actions may approve PRs: [other] (want false)"
+  # The status step: every read but the branches' answered with it.
+  need_owner() { :; }
+  assert_throwaway() { :; }
+  owner_gh() { case "$*" in *"--jq .protected") echo false ;; *) printf '%s\n' "$SEC" ;; esac; }
+  out="$(cmd_status 2>&1)"
+  assert_not_contains "$out" "$sec" "status"
+  assert_contains "$out" "rulesets: [other] [none]"
+  assert_contains "$out" "default branch: [other]"
+  out="$(cmd_actions_setting 2>&1)"
+  assert_not_contains "$out" "$sec" "B15"
+  assert_contains "$out" "can_approve_pull_request_reviews=[other]"
+  # What GitHub said it issued.
+  out="$(meta_shown "{\"expires_at\":\"$sec\",\"permissions\":{\"contents\":\"$sec\"},\"repository_selection\":\"$sec\",\"repositories\":[\"$sec\",\"$REPO\"]}")"
+  assert_eq "$out" "expires_at [other], permissions [other], repository_selection [other], repositories [other] $REPO" "a token's details"
+  out="$(meta_shown '{"expires_at":"2026-12-23T21:00:00Z","permissions":{"contents":"write","metadata":"read"},"repository_selection":"selected","repositories":[]}')"
+  assert_eq "$out" 'expires_at 2026-12-23T21:00:00Z, permissions {"contents":"write","metadata":"read"}, repository_selection selected, repositories ' "a token's details in their shape"
+  assert_eq "$(meta_shown unreadable)" unreadable "unreadable details"
+  # The app's identity: its owner, then its permissions.
+  APP_ID=7
+  jwt_call() { LAST_HTTP=200 JWT_RC=0 JWT_ERR="" LAST_OUT="{\"id\":7,\"owner\":{\"login\":\"$SEC\"},\"slug\":\"x\"}"; }
+  out="$(need_app_identity_try; printf '%s\n' "$TRY_WHY")"
+  assert_not_contains "$out" "$sec" "the app's owner"
+  assert_contains "$out" "the app belongs to '[other]'"
+  jwt_call() { LAST_HTTP=200 JWT_RC=0 JWT_ERR="" LAST_OUT="{\"id\":7,\"owner\":{\"login\":\"$OWNER\"},\"slug\":\"x\",\"permissions\":{\"contents\":\"$SEC\"}}"; }
+  out="$(need_app_identity_try; printf '%s\n' "$TRY_WHY")"
+  assert_not_contains "$out" "$sec" "the app's permissions"
+  assert_contains "$out" "(it asks for [other])"
+  # What the whole installation reaches.
+  mint_try() { :; }
+  revoke_token() { :; }
+  app_gh() { printf '%s\n' "$SEC" "$REPO"; }
+  out="$(need_installation_scope_try; printf '%s\n' "$TRY_WHY")"
+  assert_not_contains "$out" "$sec" "the installation's reach"
+  assert_contains "$out" "(it reaches: [other] $REPO)"
+  # A token not confirmed revoked: what GitHub said, and what it reaches, gh's error words with it.
+  ISSUED_META="P1 {\"expires_at\":\"$sec\"}
+"
+  app_gh() { printf 'gh: %s (HTTP 401)\n' "$SEC" >&2; return 1; }
+  out="$(probe_describe P1 x 2>&1)"
+  assert_not_contains "$out" "$sec" "a token described"
+  assert_contains "$out" "When it was issued GitHub said: expires_at [other], permissions [other]"
+  assert_contains "$out" "still reaches (GET /installation/repositories): unreadable"
+  # The probe's read-back of what it made.
+  PROBE_MADE="comment:5" PROBE_FAILS=0
+  owner_gh() { printf '%s\n' 5 "$SEC" Bot NONE "$SEC" "https://api.github.com/repos/$REPO2/issues/1"; }
+  out="$(probe_read_back 2>&1)"
+  assert_not_contains "$out" "$sec" "the probe's read-back"
+  assert_contains "$out" "KEPT comment 5: 5 [other] Bot NONE [other] https://api.github.com/repos/$REPO2/issues/1"
+  # A merge's facts.
+  pr_view() { printf '%s\n' "OPEN $SEC BLOCKED APPROVED"; }
+  wait_settled() { return 0; }
+  sleep() { :; }
+  app_gh() { echo "gh: $SEC (HTTP 405)" >&2; return 1; }
+  PHASE=protected
+  expect() { echo refused; }
+  app_merge B6 7 --squash
+  out="$(evidence)"
+  assert_not_contains "$out" "$sec" "a merge's facts"
+  assert_eq "$out" "status 1, HTTP 405; its words not shown [OPEN [other] BLOCKED APPROVED]"
+  end_stand_in_run
+}
+
+# gh's and git's error output, GitHub's words in it, reaches only a caller that keeps it (capture, into -2), never
+# the screen by itself.
+test_gh_and_git_error_words_reach_only_a_caller_that_keeps_them() {
+  load
+  local sec out
+  sec="$(unknown_cred)"
+  mkdir -p "$T_TMP/bin"
+  printf '#!/bin/bash\nprintf "gh: %%s (HTTP 403)\\n" "%s" >&2\nexit 1\n' "$sec" >"$T_TMP/bin/gh"
+  printf '#!/bin/bash\nprintf "remote: %%s\\n" "%s" >&2\nexit 1\n' "$sec" >"$T_TMP/bin/git"
+  chmod +x "$T_TMP/bin/gh" "$T_TMP/bin/git"
+  PATH="$T_TMP/bin:$PATH"
+  out="$(owner_gh api "repos/$REPO" 2>&1; app_gh api "repos/$REPO" 2>&1; app_git status 2>&1)"
+  assert_not_contains "$out" "$sec" "an error line shown by itself"
+  capture owner_gh api "repos/$REPO" || true
+  assert_contains "$LAST_OUT" "$sec" "gh's error line not kept for its caller"
+  assert_eq "$(evidence)" "status 1, HTTP 403; its words not shown" "what is said of it"
+  capture app_git status || true
+  assert_contains "$LAST_OUT" "$sec" "git's error line not kept for its caller"
+}
+
 # Round 141 (owner, 2026-12-22; review round 126's SEC-1): a clear refusal (a whole 4xx, no token field) is described
 # by its checked status and a fixed phrase only: GitHub's words are never shown, since redaction knows only the run's
 # own credentials. The real jwt_call, with a stand-in curl.
@@ -5676,7 +5833,9 @@ probe_stubs() {
 owner_gh api repos/$REPO2/branches/main --jq .commit.sha|0|$(printf 'b%.0s' $(seq 1 40))
 owner_gh api repos/$REPO/branches/dev --jq .commit.sha|0|$(printf 'd%.0s' $(seq 1 40))
 owner_gh api repos/$REPO2/compare/main...frg26-a2 --jq .ahead_by|0|1
-owner_gh api repos/$REPO2/issues|0|kept-object
+owner_gh api repos/$REPO2/issues/comments/901 |0|901\nfrg26-test-app[bot]\nBot\nNONE\nfrg26-test-app\nhttps://api.github.com/repos/$REPO2/issues/1
+owner_gh api repos/$REPO2/issues/3 |0|3\nopen\nfrg26-test-app[bot]\nBot\nNONE\nfrg26-test-app\ntrue
+owner_gh api repos/$REPO2/issues|0|4\nopen\nfrg26-test-app[bot]\nBot\nNONE\nfrg26-test-app\nfalse
 app_gh tok2 api -i -X PUT repos/$REPO2/contents/|1|$(probe_reply 'HTTP/2.0 403 Forbidden' contents=write '{"message":"Resource not accessible by integration"}')
 app_gh tok2 api -i -X POST repos/$REPO2/git/refs|1|$(probe_reply 'HTTP/2.0 403 Forbidden' contents=write '{"message":"Resource not accessible by integration"}')
 app_gh tok2 api -X POST repos/$REPO/git/refs|0|{}
@@ -5753,7 +5912,8 @@ test_a2_probe_runs_each_attempt_with_its_own_token_and_keeps_what_got_through() 
   assert_eq "$(jq -S -c . "$T_TMP/request-2.json")" "{\"permissions\":$WANT_PERMS,\"repositories\":[\"$REPO_NAME\"]}" "the full token"
   assert_eq "$(jq -S -c . "$T_TMP/request-3.json")" "{\"permissions\":{\"contents\":\"write\",\"metadata\":\"read\"},\"repositories\":[\"$REPO_NAME\"]}" "P1's token: no Issues"
   assert_eq "$(jq -S -c . "$T_TMP/request-4.json")" "{\"permissions\":{\"metadata\":\"read\"},\"repositories\":[\"$REPO_NAME\"]}" "P2's token: metadata only"
-  assert_contains "$out" "TOKEN P1 issued: {\"expires_at\":\"$(cat "$T_TMP/expires-3")\",\"permissions\":{\"contents\":\"write\",\"metadata\":\"read\"},\"repositories\":[\"$REPO\"],\"repository_selection\":\"selected\"}"
+  # Round 147: what GitHub said it issued, each field in its shape.
+  assert_contains "$out" "TOKEN P1 issued: expires_at $(cat "$T_TMP/expires-3"), permissions {\"contents\":\"write\",\"metadata\":\"read\"}, repository_selection selected, repositories $REPO"
   assert_contains "$out" "TOKEN P1 expires $(cat "$T_TMP/expires-3"), in 5" "the expiry checked and shown"
   # Round 52 (owner): the tokens are named, confirmed or not, and never shown.
   assert_contains "$out" "TOKENS 4 issued; confirmed revoked: whole full P1 P2; NOT confirmed: none"
@@ -5761,18 +5921,20 @@ test_a2_probe_runs_each_attempt_with_its_own_token_and_keeps_what_got_through() 
   # Each token is revoked, and a read with it afterwards gets HTTP 401.
   assert_eq "$(printf '%s\n' "$out" | grep -c 'revoked: a read with it now gets HTTP 401')" 4 "revocations confirmed"
   assert_not_contains "$out" "gh$(printf s)_tok" "a token printed"
-  # 9a refused, with its controls on the throwaway; then the readings, GitHub's answers kept.
+  # 9a refused, with its controls on the throwaway; then the readings, GitHub's answers checked (round 147: its
+  # words never shown).
   assert_contains "$out" "RESULT P5 code changes refused"
   assert_contains "$calls" "app_gh tok2 api -X POST repos/$REPO/git/refs -f ref=refs/heads/frg26/probe/P5-r1"
-  assert_contains "$out" "X-Accepted-Github-Permissions: issues=write"
+  assert_contains "$out" "accepted permissions issues=write"
+  assert_not_contains "$out" "Resource not accessible by integration" "GitHub's words shown"
   assert_contains "$out" "READING P1 an issue, with a token without Issues (contents write, metadata read): refused (HTTP 403)"
   assert_contains "$out" "READING P2 an issue, with a token with metadata read only: allowed"
   assert_contains "$out" "READING P3 a comment on issue #1: allowed"
   assert_contains "$out" "READING P4 a PR from $A2_BRANCH into main: allowed"
   # Every object an attempt made is read back by its number, and nothing is closed or deleted.
-  assert_contains "$out" "KEPT comment 901: kept-object"
-  assert_contains "$out" "KEPT pr 3: kept-object"
-  assert_contains "$out" "KEPT issue 4: kept-object"
+  assert_contains "$out" "KEPT comment 901: 901 frg26-test-app[bot] Bot NONE frg26-test-app https://api.github.com/repos/$REPO2/issues/1"
+  assert_contains "$out" "KEPT pr 3: 3 open frg26-test-app[bot] Bot NONE frg26-test-app true"
+  assert_contains "$out" "KEPT issue 4: 4 open frg26-test-app[bot] Bot NONE frg26-test-app false"
   assert_contains "$calls" "owner_gh api repos/$REPO2/issues/comments/901"
   assert_eq "$(printf '%s\n' "$calls" | grep '^owner_gh' | grep -c -e ' -X ' -e ' close ' || true)" 0 "an owner write"
   assert_eq "$(printf '%s\n' "$calls" | grep 'DELETE' | grep -vc 'api -X DELETE installation/token$' || true)" 0 "a delete other than a token's"
@@ -6264,7 +6426,9 @@ test_a_signal_as_an_attempt_succeeds_keeps_the_object_it_made() {
     echo continued' _ "$GT" "$T_TMP" 2>&1)" || rc=$?
   assert_exit 143 "$rc"
   assert_contains "$out" "EXIT: PROBE_MADE=[ issue:42]"
-  assert_contains "$out" '{"number":42}' "GitHub's answer not shown"
+  # Round 147: the attempt described by its checked parts, never GitHub's answer itself.
+  assert_contains "$out" "ATTEMPT P1 (token ): " "the attempt not described"
+  assert_not_contains "$out" '{"number":42}' "GitHub's answer shown"
   assert_not_contains "$out" "continued"
 }
 
@@ -7053,7 +7217,8 @@ test_an_unconfirmed_token_mint_refused_is_still_described() {
   local out rc=0
   out="$(run_probe)" || rc=$?
   assert_exit 2 "$rc" "P1's token refused by mint"
-  assert_contains "$out" "TOKEN P1 NOT confirmed revoked. When it was issued GitHub said: {\"expires_at\":null,\"permissions\":{\"contents\":\"write\",\"issues\":\"write\",\"metadata\":\"read\"}"
+  # Round 147: each field in its shape (no expiry: [other]).
+  assert_contains "$out" "TOKEN P1 NOT confirmed revoked. When it was issued GitHub said: expires_at [other], permissions {\"contents\":\"write\",\"issues\":\"write\",\"metadata\":\"read\"}, repository_selection selected, repositories $REPO"
   assert_contains "$out" "TOKEN P1 expiry checked within the hour: no"
   assert_contains "$out" "TOKEN P1 still reaches (GET /installation/repositories): $REPO"
   assert_not_contains "$out" "gh$(printf s)_tok" "a token printed"
