@@ -20,7 +20,8 @@ the number registered. GitHub issues one token per request; only a broken or hos
 `tests/permissions/github-throwaway.sh`: RECOVER_MAX (16) and TOKEN_ANSWER_MAX (65, what token_answer lists at
 most). From an answer that is not a token issued as asked, request_token registers at most the first 16 tokens that
 are not the run's already, each revoked and checked as before. If the answer holds more (or token_answer's list is
-full), the request is in CAPPED_FROM: the rest are neither registered, revoked nor checked; the request stays
+full), the request is in CAPPED_FROM: the rest (those not the run's already; one that is keeps its state, a
+clarification of 2026-12-22, review round 129's SEC-3) are neither registered, revoked nor checked; the request stays
 possibly issued, never received; the clean-up's report says the answer held more tokens than the run recovers from
 one answer (16); and the answer's text is withheld whole (tokens never registered are in it).
 

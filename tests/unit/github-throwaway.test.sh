@@ -4347,6 +4347,8 @@ EOF
       assert_contains "$last" "token4-16 " "$name: the 16th recovered token"
       assert_not_contains "$OUT" "token4-17" "$name: a 17th recovered token"
       assert_contains "$OUT" "held more tokens than this run recovers from one answer (16)" "$name: the cap reported"
+      # Round 144 (owner; review round 129's SEC-3): the cap counts new tokens only; one already the run's keeps its state.
+      assert_contains "$OUT" "(16): the rest that were not already this run's were neither registered, revoked nor checked." "$name: the cap's rest named as new tokens only"
       ;;
     large)
       assert_not_contains "$last" "token4-1" "$name: a token recovered from an answer over 1 MiB"

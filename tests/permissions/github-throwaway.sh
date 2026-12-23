@@ -108,8 +108,9 @@ RECOVERED_FROM="" # per request in UNRECEIVED whose answer held tokens (round 13
 CAPPED_FROM=""    # requests whose answer held more tokens than RECOVER_MAX (round 139): their labels
 CUT_FROM=""       # requests whose answer was not read to its end (round 140; any cause, round 141): their labels
 REQ_META=no       # yes once a token issued as asked has its details read (round 140)
-# Round 139 (owner's choice, 2026-12-21): at most this many tokens are recovered from one answer; past them, none is
-# registered, revoked or checked, the request stays possibly issued, and the report says so (CAPPED_FROM).
+# Round 139 (owner's choice, 2026-12-21): at most this many new tokens (not the run's already) are recovered from one
+# answer; past them, no further new token is registered, revoked or checked, the request stays possibly issued, and
+# the report says so (CAPPED_FROM). A token that is the run's already keeps its state (registered, or held).
 readonly RECOVER_MAX=16
 JWT_ERR=""
 JWT_RC=0
@@ -2276,15 +2277,15 @@ timed() { # <seconds> <command> [args…]
 # Round 136 (owner, 2026-12-18; review round 121's C1-C4 = SEC-1, SEC-2): a token is issued as asked (REQ_ACCEPTED)
 # only after a clean transfer with a 2xx (REQ_OK, JWT_RC), as exactly one JSON object with one token field, whose
 # value is a nonempty string (token_answer); only then is what GitHub said it issued, its expiry included, kept.
-# From any other answer, every token token_answer recovers (each once, none the run has already; round 139: the first
-# RECOVER_MAX only, the request then in CAPPED_FROM too) is registered as
+# From any other answer, the tokens token_answer recovers (each once, none the run has already; round 139: the first
+# RECOVER_MAX only, past them none, the request then in CAPPED_FROM too) are registered as
 # <label>-<i>, nothing it says trusted (its expiry unknown), and the request itself stays possibly issued, never
 # received (UNRECEIVED, with what was recovered from it in RECOVERED_FROM): recovery never settles it. A 4xx settles
 # a request (nothing issued) only after a clean transfer, as one whole JSON object with no token field.
 # Round 137 (owner, 2026-12-18; review round 122's SEC-1, C1): the answer is read as it came (jwt_call's body before
 # any redaction, kept in this function's memory only), so a token that holds one of the run's is recovered whole;
-# every token it brings is registered before anything is said, and only then is REQ_ANSWER made, redacted, and the
-# body let go (a cleared variable: no claim that the memory it held is erased). A token is the run's already only
+# the tokens it brings (up to the cap) are registered before anything is said, and only then is REQ_ANSWER made,
+# redacted, and the body let go (a cleared variable: no claim that the memory it held is erased). A token is the run's already only
 # when it is one of the run's exactly (issued_has, in_list), never one that ends, starts or holds it.
 request_token() { # <request json>
   local LC_ALL=C t meta label read i raw more="" cut="" secs start read_by
@@ -2294,14 +2295,15 @@ request_token() { # <request json>
   # + 5 from its start (round 76), so a stop held meanwhile is acted on within it; past it, the text is withheld.
   # Round 140 (owner, 2026-12-21; review round 125's C1 = SEC-2): one deadline from the request's start, on this shell's
   # own clock (redact's): the answer and then a token's details are read by read_by (CALL_SECS + ANSWER_READ_SECS),
-  # each given only what is left of it, none with less than a second left; registration (at most RECOVER_MAX tokens,
-  # from at most TOKEN_ANSWER_MAX listed) and redaction (by REDACT_BY, or withheld) take the 2 s after. Registration is
-  # never cut short by the clock: the first RECOVER_MAX tokens handed back that are not the run's already are
-  # registered whatever the time; any past the cap are not (round 139's cap: never registered, revoked or checked; the
-  # request in CAPPED_FROM, the report says so). Round 142 (owner, 2026-12-22; review round 127's C4, the wording
-  # corrected after review round 128's C1 = SEC-1; docs/decisions/2026-12-22-frg26-registration-size-bound.md): an
-  # accepted limit for stage 1 only, bounded by size (those counts, each token at most 4096 bytes), not a clock: no
-  # time bound is claimed for it.
+  # each given only what is left of it, none with less than a second left; redaction ends by REDACT_BY (2 s after
+  # read_by), or withholds. Registration (at most RECOVER_MAX tokens, from at most TOKEN_ANSWER_MAX listed) is never
+  # cut short by the clock and has no deadline of its own: the first RECOVER_MAX tokens handed back that are not the
+  # run's already are registered whatever the time; a token that is the run's already keeps its state (registered,
+  # or held); past the cap, no further new token is registered, revoked or checked (round 139's cap; the request in
+  # CAPPED_FROM, the report says so). Round 142 (owner, 2026-12-22; review round 127's C4, the wording corrected after
+  # review rounds 128 and 129; docs/decisions/2026-12-22-frg26-registration-size-bound.md): an accepted limit for
+  # stage 1 only, bounded by size (those counts, each token at most 4096 bytes), not a clock: no time bound is claimed
+  # for it.
   local REDACT_BY
   start=$((CLOCK0 + SECONDS))
   REDACT_BY=$((start + CALL_SECS + 5))
@@ -2391,8 +2393,8 @@ request_token() { # <request json>
     # is unknown, and the report says so.
     if [[ -n "$cut" ]]; then CUT_FROM="$CUT_FROM $label"; fi
   fi
-  # Every token it brought registered: only now the answer redacted of them too. Round 139: an answer holding tokens
-  # past the cap is withheld whole (they were never registered); round 140: one not read to its end too. Round 140:
+  # Its tokens registered (up to the cap): only now the answer redacted of them too. Round 139: an answer holding tokens
+  # past the cap is withheld whole (those past it were never registered); round 140: one not read to its end too. Round 140:
   # curl's words are never kept (jwt_call).
   if [[ -n "$more" || -n "$cut" ]]; then REQ_ANSWER="$REDACT_WITHHELD"; else REQ_ANSWER="$(redact "$raw")"; fi
   raw="" read="" t=""
@@ -2746,9 +2748,9 @@ app_session_try() {
 # A9's and E1's control (round 132, owner, 2026-12-17; option-b-proposal.md approach 1): <check> (a try form),
 # made in the step's own shell, as an ordinary request: never a process of its own (rounds 13 and 35 ran it in a
 # subshell only so a failed check would not end the step; every later round made up for that separation). Every
-# token it brings is the run's from its answer on (request_token registers it before anything is judged): revoked
-# here once the check is done, then confirmed (HTTP 401) by the clean-up, or named NOT confirmed, within its cap,
-# like any other. A failed check is the control's failure, said, never a stop. An answer that may mean a token
+# token it brings that request_token registers (up to its cap, RECOVER_MAX) is the run's from its answer on
+# (registered before anything is judged): revoked here once the check is done, then confirmed (HTTP 401) by the
+# clean-up, or named NOT confirmed, within its cap, like any other. A failed check is the control's failure, said, never a stop. An answer that may mean a token
 # never received stops the run, reported, as the attempt beside it does; so does a request that got no answer in
 # time (timeout_check). 0 only if the check passed: a token issued as asked.
 # Round 133 (owner; review round 118's C1 = SEC-1): the note says the failure's fixed category only (TRY_WHAT),
@@ -4445,8 +4447,9 @@ report_unreceived() {
     [[ -n "$repos" ]] || repos="every repository the installation is on"
     [[ -n "$perms" ]] || perms="the installation's $WANT_PERMS"
     local sent="the request was sent at $at by this Mac's clock" capped=""
-    # Round 139 (owner's choice): an answer with more tokens than the run recovers from one.
-    if in_list "$CAPPED_FROM" "$label"; then capped=" Its answer held more tokens than this run recovers from one answer ($RECOVER_MAX): the rest were neither registered, revoked nor checked."; fi
+    # Round 139 (owner's choice): an answer with more tokens than the run recovers from one. Round 144 (owner; review
+    # round 129's SEC-3): the cap counts new tokens only; one already the run's keeps its state.
+    if in_list "$CAPPED_FROM" "$label"; then capped=" Its answer held more tokens than this run recovers from one answer ($RECOVER_MAX): the rest that were not already this run's were neither registered, revoked nor checked."; fi
     # Round 140 (owner): an answer whose reading stopped before its end: never "every token recovered".
     if in_list "$CUT_FROM" "$label"; then capped="$capped Its answer was not read to its end (its time ran out, a stop came first, or its reader failed): any token in it beyond those recovered here is unknown, never registered, revoked nor checked."; fi
     rec="$(printf '%s' "$RECOVERED_FROM" | awk -v l="$label" '$1 == l { $1 = ""; sub(/^ /, ""); print; exit }')"
@@ -5867,7 +5870,8 @@ cmd_unsuspend_check() {
   [[ -n "$first" ]] || die "run suspend-check first"
   local ctl=failed
   # app_session's checks, in this step's own shell (round 132): a failure is the control's, said, never a stop of
-  # this step; every token they bring is revoked here and confirmed by the clean-up.
+  # this step; every token they bring that is registered (up to request_token's cap) is revoked here and confirmed by
+  # the clean-up.
   if control_request app_session_try; then ctl=ok; fi
   # The installation exists again, so this is not "final" (round 14, SEC-1): a token that can't be
   # revoked stays held, and the step fails so it is run again.

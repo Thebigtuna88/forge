@@ -9,13 +9,17 @@
 - **Correction (2026-12-22, review round 128's C1 = SEC-1):** the option, as asked, said both that every token handed
   back is "never dropped" and that at most 16 of at most 65 are registered. Those disagree. The code always followed
   the cap (docs/decisions/2026-12-21-frg26-token-recovery-cap.md), and the owner chose to keep it and correct this
-  note's wording ("Keep cap, fix wording (Recommended)"). No token past the cap is registered, revoked or checked.
+  note's wording ("Keep cap, fix wording (Recommended)"). Past the cap, no further new token is registered, revoked
+  or checked. Review round 129 (C2-C4 = SEC-2, SEC-3): the owner chose to sweep every such comment ("Sweep every
+  comment (Recommended)"): the cap counts new tokens only, a token already the run's keeps its state, and
+  registration has no deadline of its own.
 
 ## Why
 
 Round 140 reads a token request's answer, and then a token's details, within one deadline from the request's start
 (CALL_SECS + 3), and redaction ends by the hold (CALL_SECS + 5) or withholds. Between them, the whole tokens the
-answer's reader handed back are registered, up to the cap of 16, so the clean-up revokes and checks them. Stopping
+answer's reader handed back that are not the run's already are registered, up to the cap of 16, so the clean-up
+revokes and checks them; registration has no deadline of its own. Stopping
 that at a clock would leave a token the run holds, and could register, unregistered: never revoked, working until it
 expires. A token held and never revoked is the worse outcome than a short delay to a held stop.
 
@@ -23,9 +27,10 @@ expires. A token held and never revoked is the worse outcome than a short delay 
 
 `tests/permissions/github-throwaway.sh`, request_token: registration is never cut short by the clock. It is bounded by
 size only: token_answer lists at most TOKEN_ANSWER_MAX (65) tokens, each at most 4096 bytes, and at most RECOVER_MAX
-(16) are registered (the cap, docs/decisions/2026-12-21-frg26-token-recovery-cap.md). Any token past the cap is not
-registered, revoked or checked: the request is in CAPPED_FROM, stays possibly issued, its answer is withheld, and the
-clean-up's report says so (as that decision accepted). No time bound is claimed for registration.
+(16) new ones, not the run's already, are registered (the cap, docs/decisions/2026-12-21-frg26-token-recovery-cap.md).
+A token that is the run's already is skipped and keeps its state (registered, or held on purpose). Past the cap, no
+further new token is registered, revoked or checked: the request is in CAPPED_FROM, stays possibly issued, its answer
+is withheld, and the clean-up's report says so (as that decision accepted). No time bound is claimed for registration.
 
 Measured on the owner's Mac (work/FRG-26-permissions-isolation/evidence/342): an answer of 65 distinct tokens of
 4000+ bytes each, the run's lists already holding 100 tokens of 4096 bytes: the whole request_token (reading,
