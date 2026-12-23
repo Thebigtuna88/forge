@@ -3696,7 +3696,7 @@ EOF
       assert_not_contains "$OUT" "NEXT TEST ACTION" "$name: a test action after it"
       assert_contains "$OUT" "TOKEN token4 possibly issued, never received" "$name"
       assert_contains "$OUT" "was not read to its end" "$name: the answer's reading stopped"
-      assert_contains "$OUT" "is unknown, never registered" "$name: its tokens unknown"
+      assert_contains "$OUT" "$CUT_SENTENCE" "$name: its tokens unknown"
       assert_not_contains "$(cat "$T_TMP/calls")" "app_gh 4 api -X DELETE" "$name: a token taken from an unread answer"
       ;;
     details)
@@ -3771,7 +3771,7 @@ reader_stopped_case() { # <name> <sed expression for the copy's reader> <text th
   assert_not_contains "$OUT" "$t5" "$name: a token printed"
   assert_eq "$(grep -c . "$T_TMP/not-whole")" 0 "$name: a request with a piece of a token"
   assert_contains "$OUT" "was not read to its end" "$name: the answer's reading stopped"
-  assert_contains "$OUT" "is unknown, never registered" "$name: what it did not hand back"
+  assert_contains "$OUT" "$CUT_SENTENCE" "$name: what it did not hand back"
   ((SECS <= CALL_SECS + 3 + CLEANUP_SECS + 3)) || _t_fail "$name: ${SECS}s, past the reading deadline, the clean-up's cap and a few"
   assert_recovered "$name" "$@"
   if [[ $_T_CUR_FAILED -ne 0 && $shown == no ]]; then shown_out "$name"; shown=yes; fi
@@ -3796,6 +3796,32 @@ test_a_reader_that_fails_before_any_token_has_its_answer_withheld() {
   assert_contains "$out" "answer=[$REDACT_WITHHELD]" "the answer withheld"
   assert_contains "$out" "unreceived=yes cut=[ P1]" "the request possibly issued, its answer not read to its end"
   assert_contains "$out" "Its answer was not read to its end (its time ran out, a stop came first, or its reader failed)"
+}
+
+# Round 146 (owner, 2026-12-23; review round 131's C2 = SEC-2): an answer not read to its end may hold a token that is
+# already the run's, which keeps its state: the report says only that a token in it not already the run's, beyond
+# those recovered, is unknown, never registered, revoked nor checked. The same failing reader, the whole 403 holding a
+# token the run registered before.
+CUT_SENTENCE="Its answer was not read to its end (its time ran out, a stop came first, or its reader failed): any token in it that was not already this run's, beyond those recovered here, is unknown: never registered, revoked nor checked."
+test_a_cut_answer_s_report_leaves_out_a_token_already_the_run_s() {
+  local tok out
+  tok="$(cleanup_token 7)"
+  # shellcheck disable=SC2016 # perl's own text
+  cleanup_stubs -e 's/^pos(\$buf) = 0;$/exit 2; pos($buf) = 0;/'
+  assert_contains "$TOKEN_ANSWER" "exit 2; pos" "the copy's reader"
+  printf '{"message":"Forbidden","x":"%s"}' "$tok" >"$T_TMP/answer-body"
+  jwt_call() { LAST_HTTP=403 JWT_RC=0 JWT_ERR="" LAST_OUT="$(cat "$T_TMP/answer-body")"; return 1; }
+  out="$(ISSUED="$ISSUED known7=$tok" ISSUED_META="${ISSUED_META}known7 unreadable
+"
+    MINT_LABEL=P1; request_token '{"permissions":{"metadata":"read"}}'
+    [[ " $ISSUED " == *" known7=$tok "* ]] && echo "known7 still the run's"
+    printf 'cut=[%s]\n' "$CUT_FROM"
+    report_unreceived 2>&1)"
+  assert_not_contains "$out" "$tok" "the run's token printed"
+  assert_contains "$out" "known7 still the run's" "the run's token kept"
+  assert_contains "$out" "cut=[ P1]" "its answer not read to its end"
+  assert_contains "$out" "$CUT_SENTENCE" "the cut answer reported"
+  assert_not_contains "$out" "any token in it beyond those recovered here" "every token past those recovered called unknown"
 }
 
 # Round 141 (owner, 2026-12-22; review round 126's SEC-1): a clear refusal (a whole 4xx, no token field) is described

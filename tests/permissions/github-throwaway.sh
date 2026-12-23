@@ -4453,8 +4453,9 @@ report_unreceived() {
     # (owner; review round 130's C2 = SEC-2): one sentence true both when more than RECOVER_MAX new tokens were seen
     # and when token_answer's list was full (TOKEN_ANSWER_MAX: more may have been left out, none of them new or not).
     if in_list "$CAPPED_FROM" "$label"; then capped=" Its answer may hold more tokens than this run recovers from one answer ($RECOVER_MAX new ones, from at most $TOKEN_ANSWER_MAX listed): any token in it that was not already this run's, beyond those recovered here, was neither registered, revoked nor checked."; fi
-    # Round 140 (owner): an answer whose reading stopped before its end: never "every token recovered".
-    if in_list "$CUT_FROM" "$label"; then capped="$capped Its answer was not read to its end (its time ran out, a stop came first, or its reader failed): any token in it beyond those recovered here is unknown, never registered, revoked nor checked."; fi
+    # Round 140 (owner): an answer whose reading stopped before its end: never "every token recovered". Round 146
+    # (owner; review round 131's C2 = SEC-2): a token in it already the run's keeps its state, as for the cap.
+    if in_list "$CUT_FROM" "$label"; then capped="$capped Its answer was not read to its end (its time ran out, a stop came first, or its reader failed): any token in it that was not already this run's, beyond those recovered here, is unknown: never registered, revoked nor checked."; fi
     rec="$(printf '%s' "$RECOVERED_FROM" | awk -v l="$label" '$1 == l { $1 = ""; sub(/^ /, ""); print; exit }')"
     if [[ -n "$rec" ]]; then
       say "TOKEN $label possibly issued, never received: its request's answer did not end cleanly with one whole token answer, so whether and what GitHub issued is unknown. Recovered from it and registered: $rec (revoked and checked like any, their expiry unknown).$capped GitHub may also have issued a token this run did not recover, which it can't revoke or check. If so, it carries at most: repositories $repos; permissions $perms; its expiry is unknown: GitHub gives such a token one hour from when it issues it, and this run doesn't know whether or when that was ($sent). This run does not ask for it again"
