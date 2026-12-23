@@ -105,7 +105,8 @@ ISSUED_META=""   # one line per token: label, then GitHub's answer when it was i
 UNRECEIVED=""    # per token request with no complete answer: label, when it was sent (this Mac's clock), the request
 PENDING_MINT=""  # the token request in progress, in the same form, until its answer is settled
 RECOVERED_FROM="" # per request in UNRECEIVED whose answer held tokens (round 136): its label, then theirs
-CAPPED_FROM=""    # requests whose answer held more tokens than RECOVER_MAX (round 139): their labels
+CAPPED_FROM=""    # requests whose answer may hold more new tokens than RECOVER_MAX (round 139; round 145: more than
+                  # RECOVER_MAX new ones seen, or token_answer's list full): their labels
 CUT_FROM=""       # requests whose answer was not read to its end (round 140; any cause, round 141): their labels
 REQ_META=no       # yes once a token issued as asked has its details read (round 140)
 # Round 139 (owner's choice, 2026-12-21): at most this many new tokens (not the run's already) are recovered from one
@@ -2257,9 +2258,9 @@ timed() { # <seconds> <command> [args…]
 # sent until a token its answer brings is registered (rounds 58, 59): a signal while it is out is
 # acted on once the answer is in hand, normally within curl's own CALL_SECS (20s), or CALL_SECS + 5
 # if curl fails to stop and app_curl's backstop ends it (an accepted limit for stage 1 commands only,
-# not the production broker: owner, 2026-11-18, round 76). A token in a whole answer is registered
+# not the production broker: owner, 2026-11-18, round 76). A token issued as asked, in a whole answer, is registered
 # (TOKEN, OUTSTANDING, MINTED, ISSUED, ISSUED_META) before the signal is acted on, so the clean-up
-# tries its revocation and checks it. A token is taken from the answer whatever happened to the transfer
+# tries its revocation and checks it (one recovered from any other answer: only up to the cap, below). A token is taken from the answer whatever happened to the transfer
 # (round 56, C1), a whole string value only, never a cut one: from a lost or cut answer too, whole tokens in what did
 # arrive are recovered and registered (round 136), but only up to the cap (RECOVER_MAX, round 139) and only those its
 # reader handed back by the reading deadline (round 140): round 141 (owner; review round 126's C3), never "every".
@@ -2393,9 +2394,9 @@ request_token() { # <request json>
     # is unknown, and the report says so.
     if [[ -n "$cut" ]]; then CUT_FROM="$CUT_FROM $label"; fi
   fi
-  # Its tokens registered (up to the cap): only now the answer redacted of them too. Round 139: an answer holding tokens
-  # past the cap is withheld whole (those past it were never registered); round 140: one not read to its end too. Round 140:
-  # curl's words are never kept (jwt_call).
+  # Its tokens registered (up to the cap): only now the answer redacted of them too. Round 139: an answer that may
+  # hold tokens past the cap is withheld whole (any new token past it was never registered; one already the run's
+  # keeps its state); round 140: one not read to its end too. Round 140: curl's words are never kept (jwt_call).
   if [[ -n "$more" || -n "$cut" ]]; then REQ_ANSWER="$REDACT_WITHHELD"; else REQ_ANSWER="$(redact "$raw")"; fi
   raw="" read="" t=""
   got=()
@@ -4447,9 +4448,11 @@ report_unreceived() {
     [[ -n "$repos" ]] || repos="every repository the installation is on"
     [[ -n "$perms" ]] || perms="the installation's $WANT_PERMS"
     local sent="the request was sent at $at by this Mac's clock" capped=""
-    # Round 139 (owner's choice): an answer with more tokens than the run recovers from one. Round 144 (owner; review
-    # round 129's SEC-3): the cap counts new tokens only; one already the run's keeps its state.
-    if in_list "$CAPPED_FROM" "$label"; then capped=" Its answer held more tokens than this run recovers from one answer ($RECOVER_MAX): the rest that were not already this run's were neither registered, revoked nor checked."; fi
+    # Round 139 (owner's choice): an answer that may hold more tokens than the run recovers from one. Round 144 (owner;
+    # review round 129's SEC-3): the cap counts new tokens only; one already the run's keeps its state. Round 145
+    # (owner; review round 130's C2 = SEC-2): one sentence true both when more than RECOVER_MAX new tokens were seen
+    # and when token_answer's list was full (TOKEN_ANSWER_MAX: more may have been left out, none of them new or not).
+    if in_list "$CAPPED_FROM" "$label"; then capped=" Its answer may hold more tokens than this run recovers from one answer ($RECOVER_MAX new ones, from at most $TOKEN_ANSWER_MAX listed): any token in it that was not already this run's, beyond those recovered here, was neither registered, revoked nor checked."; fi
     # Round 140 (owner): an answer whose reading stopped before its end: never "every token recovered".
     if in_list "$CUT_FROM" "$label"; then capped="$capped Its answer was not read to its end (its time ran out, a stop came first, or its reader failed): any token in it beyond those recovered here is unknown, never registered, revoked nor checked."; fi
     rec="$(printf '%s' "$RECOVERED_FROM" | awk -v l="$label" '$1 == l { $1 = ""; sub(/^ /, ""); print; exit }')"
@@ -5834,7 +5837,7 @@ cmd_suspend_check() {
   state_set E1 "pending HTTP-none" || die "can't write $STATE, where this step's observation is kept"
   state_set E1_HELD pending || die "can't write $STATE, where this step's observation is kept"
   state_set E1_AFTER none || die "can't write $STATE, where this step's observation is kept"
-  # Through request_token, with its safeguards (round 60, C1): a token it brings is on the exit
+  # Through request_token, with its safeguards (round 60, C1): a token it registers (up to its cap) is on the exit
   # clean-up's list before it is revoked, so a failed revocation is tried again (round 27, SEC-1).
   request_token "{\"repositories\":[\"$REPO_NAME\"],\"permissions\":$WANT_PERMS}"
   attempt_stop "the token request"

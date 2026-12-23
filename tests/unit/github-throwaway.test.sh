@@ -4245,11 +4245,13 @@ EOF
 # Round 140 (owner, 2026-12-21; review round 125's C1 = SEC-2): also with a details read that never ends after a whole
 # answer (a stand-in jq): it is stopped at the reading deadline (CALL_SECS + 3 from the request's start), within the
 # hold; the received token stays received, its expiry unknown, and is revoked.
+# Round 145 (owner, 2026-12-23; review round 130's C2 = SEC-2): also with a full list of 65 tokens, all already the
+# run's: none registered again; the cap's one sentence, true for it as for thousands of new ones, never "held more".
 test_a_stop_during_a_heavy_token_answer_stays_within_its_bound() {
   local case name kind child shown=no
   child=$(((RANDOM % 900 + 100) * 100)) # as above
   for case in "one short token packed 32768 times|packed" "5000 distinct tokens|distinct" "an answer over 1 MiB|large" \
-    "a details read that never ends|details"; do
+    "a details read that never ends|details" "a full list of 65 tokens, all already the run's|known"; do
     IFS='|' read -r name kind <<<"$case"
     child=$((child + 1))
     short_copy
@@ -4272,12 +4274,23 @@ test_a_stop_during_a_reader_that_never_ends_stays_within_its_bound() {
 # One case of the two tests above, on the copy short_copy loaded (shown: the caller's, set once a failing case's
 # output is shown).
 heavy_answer_stop() { # <name> <kind> <child>
-  local name="$1" kind="$2" child="$3" body i start first last rc
+  local name="$1" kind="$2" child="$3" body i start first last rc seed=""
+  local CAP_SENTENCE="Its answer may hold more tokens than this run recovers from one answer (16 new ones, from at most 65 listed): any token in it that was not already this run's, beyond those recovered here, was neither registered, revoked nor checked."
   rm -f "$T_TMP/jq-hung" "$T_TMP/bin/jq"
   WORK="$T_TMP/work"
   request_tools "$child"
   rc=18
   case "$kind" in
+    known)
+      # Round 145 (owner; review round 130's C2 = SEC-2): a full list (TOKEN_ANSWER_MAX) of tokens the run has
+      # already: none is new, so none is registered; the cap's sentence must still be true.
+      body=""
+      for ((i = 1; i <= 65; i++)); do
+        body="$body{\"token\":\"q${i}k\"}"
+        seed="$seed ISSUED=\"\$ISSUED known$i=q${i}k\"; ISSUED_META=\"\${ISSUED_META}known$i unreadable
+\";"
+      done
+      ;;
     packed)
       body=" qq"
       for ((i = 0; i < 15; i++)); do body="$body$body"; done
@@ -4316,7 +4329,7 @@ exit $rc
 EOF
   chmod +x "$T_TMP/bin/curl"
   # shellcheck disable=SC2016 # run inside the stopped run: $PPID there is the run itself
-  stopped_run_cleanup 0 "INSTALLATION_ID=77; : >\$WORK/jwt.hdr; PATH=\"$T_TMP/bin:\$PATH\"" '/bin/sh -c "/bin/sleep 0.3; kill -TERM \$PPID" & mint_token; echo "NEXT TEST ACTION"'
+  stopped_run_cleanup 0 "INSTALLATION_ID=77; : >\$WORK/jwt.hdr; PATH=\"$T_TMP/bin:\$PATH\"" "$seed"'/bin/sh -c "/bin/sleep 0.3; kill -TERM \$PPID" & mint_token; echo "NEXT TEST ACTION"'
   last="$(printf '%s\n' "$OUT" | tail -n 1)"
   assert_exit 143 "$RC" "$name: the run's status (137: still running after 20s)"
   start="$(grep ' curl ' "$T_TMP/tools" | head -n 1 | cut -d' ' -f1)"
@@ -4346,9 +4359,13 @@ EOF
       assert_eq "$(grep '^q' "$T_TMP/revoked" | sort -u | grep -c .)" 16 "$name: recovered tokens whose revocation was sent"
       assert_contains "$last" "token4-16 " "$name: the 16th recovered token"
       assert_not_contains "$OUT" "token4-17" "$name: a 17th recovered token"
-      assert_contains "$OUT" "held more tokens than this run recovers from one answer (16)" "$name: the cap reported"
-      # Round 144 (owner; review round 129's SEC-3): the cap counts new tokens only; one already the run's keeps its state.
-      assert_contains "$OUT" "(16): the rest that were not already this run's were neither registered, revoked nor checked." "$name: the cap's rest named as new tokens only"
+      # Round 145 (owner; review round 130's C2 = SEC-2): one sentence, true for a full list and for more than 16 new.
+      assert_contains "$OUT" "$CAP_SENTENCE" "$name: the cap reported"
+      ;;
+    known)
+      assert_contains "$OUT" "$CAP_SENTENCE" "$name: the cap reported"
+      assert_not_contains "$OUT" "held more tokens than" "$name: more than 16 new tokens claimed"
+      assert_not_contains "$last" "token4-1" "$name: a token already the run's registered again"
       ;;
     large)
       assert_not_contains "$last" "token4-1" "$name: a token recovered from an answer over 1 MiB"

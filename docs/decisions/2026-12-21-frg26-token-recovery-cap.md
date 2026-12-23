@@ -3,7 +3,8 @@
 - **Date:** 2026-12-21
 - **Decided by:** owner (Thebigtuna88), during round 139 (review-lens round 124's SEC-1)
 - **Status:** accepted, in the scope below only. An exception to round 119's rule that every token value received
-  is registered and its revocation tried: that rule still holds for the first 16 tokens of an answer.
+  is registered and its revocation tried: that rule still holds for the first 16 new tokens (not the run's already)
+  of an answer.
 - **Owner's choice:** "Cap per answer (Recommended)", from: a cap per answer; registering every token with
   registration and the clean-up reworked to scale; or bounding redaction only.
 
@@ -22,8 +23,10 @@ most). From an answer that is not a token issued as asked, request_token registe
 are not the run's already, each revoked and checked as before. If the answer holds more (or token_answer's list is
 full), the request is in CAPPED_FROM: the rest (those not the run's already; one that is keeps its state, a
 clarification of 2026-12-22, review round 129's SEC-3) are neither registered, revoked nor checked; the request stays
-possibly issued, never received; the clean-up's report says the answer held more tokens than the run recovers from
-one answer (16); and the answer's text is withheld whole (tokens never registered are in it).
+possibly issued, never received; the clean-up's report says the answer may hold more tokens than the run recovers
+from one answer (16 new ones, from at most 65 listed), and that any token in it not already the run's, beyond those
+recovered, was neither registered, revoked nor checked (one sentence, true for a full list too: 2026-12-23, review
+round 130's C2 = SEC-2); and the answer's text is withheld whole (tokens never registered may be in it).
 
 ## Scope
 
