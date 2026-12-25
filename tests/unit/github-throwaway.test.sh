@@ -3981,6 +3981,41 @@ test_gh_and_git_error_words_reach_only_a_caller_that_keeps_them() {
   assert_contains "$LAST_OUT" "$sec" "git's error line not kept for its caller"
 }
 
+# Round 148 (owner, 2026-12-24; review round 133's SEC-1 = C2): S2d's files are emptied once read, so neither GitHub's
+# answer nor gh's error text stays in the work folder; its verdict unchanged.
+test_s2d_leaves_no_answer_in_its_files() {
+  s2d_stubs
+  local sec out
+  sec="$(unknown_cred)"
+  s2d_post_answer 'HTTP/2.0 422 Unprocessable Entity' 1 "{\"message\":\"$sec\",\"errors\":\"$sec\"}" "gh: $sec (HTTP 422)"
+  out="$(t_S2d)"
+  assert_contains "$out" "S2D approval: HTTP 422 (exit 1);"
+  assert_not_contains "$out" "$sec" "an unknown credential shown"
+  assert_eq "$(cat "$WORK/s2d.out" "$WORK/s2d.err")" "" "S2d's files left holding the answer"
+  end_stand_in_run
+}
+
+# Round 148 (owner; review round 133's C1): a permission name is shown only if it is one of the script's own; any
+# other is [other], in x-accepted-github-permissions and in the permissions GitHub lists. The verdicts unchanged.
+test_only_the_script_s_own_permission_names_are_shown() {
+  load
+  local out body
+  assert_eq "$(accepted_permissions_of 'issues=write, pw_secret_unknown=write')" "issues=write [other]" "an unknown name in the header"
+  assert_eq "$(accepted_permissions_of 'contents=write,metadata=read')" "contents=write metadata=read" "known names"
+  assert_eq "$(accepted_permissions_of 'pull_requests=write,repository_hooks=read')" "pull_requests=write repository_hooks=read" "known names across the list's lines"
+  assert_eq "$(shown perms '{"pull_requests":"write","repository_hooks":"read"}')" '{"pull_requests":"write","repository_hooks":"read"}' "a list's names across the list's lines"
+  assert_eq "$(shown perms '{"contents":"write","pw_secret_unknown":"read"}')" "[other]" "an unknown name in a list"
+  assert_eq "$(shown perms '{"contents":"write","metadata":"read"}')" '{"contents":"write","metadata":"read"}' "a list of known names"
+  body='{"message":"x"}'
+  PROBE_STUB="$(printf 'HTTP/2.0 403 Forbidden\r\nX-GitHub-Request-Id: ABCD:1234:5678:9ABC:DEF0\r\nX-RateLimit-Remaining: 4999\r\nX-RateLimit-Resource: core\r\nX-Accepted-GitHub-Permissions: issues=write, pw_secret_unknown=write\r\nContent-Length: %s\r\n\r\n%s' "${#body}" "$body")"
+  probe_run() { printf '%s' "$PROBE_STUB"; return 1; }
+  PROBE_LABEL=P9
+  out="$(probe_attempt P9 - - -X POST "repos/$REPO2/issues" -f title=x 2>&1)"
+  assert_not_contains "$out" "pw_secret_unknown" "an unknown permission name shown"
+  assert_contains "$out" "accepted permissions issues=write [other]"
+  assert_contains "$out" "ATTEMPT P9 (token P9): refused"
+}
+
 # Round 141 (owner, 2026-12-22; review round 126's SEC-1): a clear refusal (a whole 4xx, no token field) is described
 # by its checked status and a fixed phrase only: GitHub's words are never shown, since redaction knows only the run's
 # own credentials. The real jwt_call, with a stand-in curl.

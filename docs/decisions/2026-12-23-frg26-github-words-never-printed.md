@@ -3,7 +3,8 @@
 - **Date:** 2026-12-23
 - **Decided by:** owner (Thebigtuna88), during round 147 (review round 132's C1 = SEC-1, open since review round 128)
 - **Status:** accepted, for `tests/permissions/github-throwaway.sh`.
-- **Owner's choices:** "Fix: never print their words (Recommended)", then "One rule everywhere (Recommended)".
+- **Owner's choices:** "Fix: never print their words (Recommended)", then "One rule everywhere (Recommended)"; round
+  148 (review round 133): "Empty them after reading (Recommended)", "Only the script's 10 names (Recommended)".
 
 ## Why
 
@@ -22,11 +23,13 @@ know could therefore reach the chat (rule 10).
    completion).
 2. A value read from an answer is printed only in its expected shape, else as `[other]` (`shown`): a whole number, a
    40-hex sha, a UTC time, a GitHub login, an owner/repo name, a word from a fixed list of GitHub's states and the
-   run's own placeholders, a JSON object of permission=read|write|admin, a JSON list of repositories, one of REPO2's
+   run's own placeholders, a JSON object of permission=read|write|admin (each name one of the ten the script uses,
+   round 148; so too in x-accepted-github-permissions, any other name `[other]`), a JSON list of repositories, one of REPO2's
    issue URLs, or one of the run's own expected values. A value that only differed from what was expected (an
    Environment, a ruleset, a first branch's name, an app's slug, a PR number) is not shown at all.
 3. gh's and git's error output is dropped unless the caller keeps it to judge the answer (`into -2`, so `capture`;
-   `s2d_post`'s file); what is kept is never printed (rule 1).
+   `s2d_post`'s file); what is kept is never printed (rule 1). S2d's two files are emptied once read (round 148): a
+   run stopped between the request and the read leaves them until the next attempt, and emptying is not an erasure.
 
 No verdict changes: verdicts read the answers themselves (`LAST_OUT`, the parsed headers, the kept error output),
 never what is printed. The messages say less.

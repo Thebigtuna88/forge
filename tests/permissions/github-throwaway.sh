@@ -1259,12 +1259,18 @@ evidence() {
 
 # Round 147 (owner: "One rule everywhere"): a value read from GitHub's answer is printed only in its expected shape,
 # else as [other]. Shapes: num; sha (40 hex); time (UTC, to the second); login (GitHub's form, [bot] allowed); repo
-# (owner/name); word (one of SHOWN_WORDS); perms (a JSON object of name: read|write|admin); repos (a JSON list of
-# repo); issue_url (one of REPO2's issues, as the API names it); known (one of the wanted values, or of their lines).
+# (owner/name); word (one of SHOWN_WORDS); perms (a JSON object of name: read|write|admin, each name one of
+# PERM_NAMES); repos (a JSON list of repo); issue_url (one of REPO2's issues, as the API names it); known (one of the
+# wanted values, or of their lines).
 readonly SHOWN_WORDS="true false null none error unknown unreadable open closed all selected read write admin User Bot
 Organization OPEN CLOSED MERGED MERGEABLE CONFLICTING UNKNOWN BEHIND BLOCKED CLEAN DIRTY DRAFT HAS_HOOKS UNSTABLE
 APPROVED CHANGES_REQUESTED REVIEW_REQUIRED OWNER MEMBER COLLABORATOR CONTRIBUTOR FIRST_TIME_CONTRIBUTOR FIRST_TIMER
 MANNEQUIN NONE"
+# The permission names the script itself uses (round 148, owner): any other name GitHub gives is shown as [other].
+readonly PERM_NAMES="actions_variables administration contents deployments environments issues metadata pull_requests
+repository_hooks secrets"
+perm_known() { [[ " $(printf '%s' "$PERM_NAMES" | tr '\n' ' ') " == *" $1 "* ]]; } # <name>
+
 shown() ( # [-e] <shapes, |-separated> <value> [wanted…] — <value>, or [other]; with -e, each of its words so
   set -f
   if [[ "$1" != -e ]]; then
@@ -1281,7 +1287,7 @@ shown() ( # [-e] <shapes, |-separated> <value> [wanted…] — <value>, or [othe
 )
 
 shown_is() { # <shapes, |-separated> <value> [wanted…] — whether <value> has one of the shapes
-  local shapes="$1" v="$2" s w re n
+  local shapes="$1" v="$2" s w re n rest
   local login='[A-Za-z0-9](-?[A-Za-z0-9]){0,38}' name='[A-Za-z0-9._-]{1,100}'
   shift 2
   local IFS='|'
@@ -1295,6 +1301,15 @@ shown_is() { # <shapes, |-separated> <value> [wanted…] — whether <value> has
       perms)
         [[ "$v" != "{}" ]] || return 0
         re='^\{"[a-z_]{1,40}":"(read|write|admin)"(,"[a-z_]{1,40}":"(read|write|admin)")*\}$'
+        [[ "$v" =~ $re ]] || continue
+        # Each name one of the script's own (round 148).
+        rest="${v#\{}" rest="${rest%\}}"
+        while [[ -n "$rest" ]]; do
+          n="${rest%%,*}" n="${n%%:*}" n="${n//\"/}"
+          perm_known "$n" || continue 2
+          if [[ "$rest" == *,* ]]; then rest="${rest#*,}"; else rest=""; fi
+        done
+        return 0
         ;;
       repos) re="^\\[(\"$login/$name\"(,\"$login/$name\")*)?\\]\$" ;;
       word)
@@ -1606,7 +1621,8 @@ accepted_permissions_of() { # <x-accepted-github-permissions> — "name=level �
   local p out=""
   for p in $(printf '%s' "$1" | tr ',;' '  '); do
     [[ "$p" =~ ^[a-z_]{1,40}=(read|write|admin)$ ]] || { printf '[other]'; return; }
-    out="$out $p"
+    # A name not the script's own is [other] (round 148): an operation's permission is always one of them.
+    if perm_known "${p%%=*}"; then out="$out $p"; else out="$out [other]"; fi
   done
   printf '%s' "${out# }"
 }
@@ -5444,7 +5460,9 @@ S2D_MISSING=""    # which of the criteria for a refusal didn't hold, "; "-separa
 
 # The attempt. Identity encoding is asked for, so the body arrives as GitHub sent it and its length can
 # be checked against Content-Length (round 80, C1): Go's client, which gh uses, drops Content-Length
-# when it decompresses an answer itself. Its output and error output go to files, read whole.
+# when it decompresses an answer itself. Its output and error output go to files, read whole, then
+# emptied (round 148): if the run is stopped between the request and the read, they keep the answer until
+# the next attempt empties them; emptying a file is not an erasure.
 s2d_post() { # <run id> <Environment id>
   local ERR_KEPT=1 # its error output read from its file (round 147)
   owner_gh api -i -X POST "repos/$REPO/actions/runs/$1/pending_deployments" -H "Accept-Encoding: identity" \
@@ -5454,7 +5472,8 @@ s2d_post() { # <run id> <Environment id>
 # The owner's approval of the run's deployment. Kept: GitHub's status, gh's exit status, the request id,
 # x-ratelimit-remaining and x-ratelimit-resource (each of its known form), the body's kind and known
 # words, whether gh's error line repeats GitHub's words, and whether the answer is shown complete.
-# Never kept: the body's text, gh's error text, any other header.
+# Never kept past the read: the body's text, gh's error text, any other header (their files emptied once
+# read, round 148).
 s2d_approve() { # <run id> <Environment id>
   # shellcheck disable=SC2034 # ignored: into's output, empty (the request writes its own files)
   local LC_ALL=C raw body="" length="" err ignored=""
@@ -5469,6 +5488,8 @@ s2d_approve() { # <run id> <Environment id>
   raw="$(cat "$WORK/s2d.out"; printf x)"
   raw="${raw%x}"
   err="$(cat "$WORK/s2d.err")"
+  : >"$WORK/s2d.out" # emptied once read (round 148): not kept in the work folder
+  : >"$WORK/s2d.err"
   # Read as every app attempt's answer is (round 112: one reader, http_answer).
   http_answer "$raw" "$S2D_RC"
   S2D_HTTP="$HA_STATUS" S2D_REQUEST_ID="$HA_REQUEST_ID" S2D_REMAINING="$HA_REMAINING" S2D_RESOURCE="$HA_RESOURCE"
