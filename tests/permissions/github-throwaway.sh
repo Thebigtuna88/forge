@@ -329,6 +329,11 @@ issued_has() { # <token> — 0 if ISSUED holds exactly that token
 
 say() { redact "$*"; printf '\n'; }
 
+# Text goes to a command's input only through a pipe (round 150, owner; review round 135's SEC-1): bash 3.2
+# keeps a here-string's or a here-document's text in a temporary file, so the script has neither. A reader
+# that stops early may fail this write; its message is not wanted.
+feed() { printf '%s\n' "$1" 2>/dev/null; } # <text> — the text, then a newline, as a here-string gave it
+
 # Set once the bypass tests start; cleared when cmd_tests sweeps on its own. While it's set, any
 # other way out (die, or bash stopping on an error) closes the open test PRs first, so a PR (B11's
 # with auto-merge armed) is never left behind. Subshells don't run this trap.
@@ -507,7 +512,7 @@ revocation_judged() { # <label> <token>
 expiry_of() { # <label>
   local meta exp at
   meta="$(printf '%s' "$ISSUED_META" | awk -v l="$1" '$1 == l { sub(/^[^ ]+ /, ""); print; exit }')"
-  exp="$(jq -r '.expires_at // empty' <<<"$meta" 2>/dev/null)" || return 1
+  exp="$(feed "$meta" | jq -r '.expires_at // empty' 2>/dev/null)" || return 1
   at="$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$exp" +%s 2>/dev/null)" || return 1
   [[ "$at" =~ ^[0-9]+$ ]] || return 1
   printf '%s' "$at"
@@ -590,7 +595,7 @@ unknown_writes() {
   while IFS= read -r f; do
     [[ -n "$f" ]] || continue
     all="$all${f#* } (cut short by the stop)"$'\n'
-  done <<<"$WRITES_OUT"
+  done < <(feed "$WRITES_OUT")
   all="$(printf '%s' "$all" | sort -u)"
   if [[ -n "$PENDING_CREATE" && $'\n'"$all" != *$'\n'"$PENDING_CREATE ("* ]]; then
     all="$all"$'\n'"$PENDING_CREATE (no complete answer registered: it may have been made)"
@@ -602,7 +607,7 @@ unknown_writes() {
       [[ "$f" != "owner gh issue close ${n#\#} --repo $REPO ("* ]] || settled=1
     done
     [[ -n "$settled" ]] || printf ' %s;' "$f"
-  done <<<"$all"
+  done < <(feed "$all")
 }
 
 # This run's test issues it made, or whose close it started, not read back closed: " #n" each.
@@ -922,7 +927,7 @@ into() { # [-2] [-b] <var> <command…>
     # Round 149 (owner): the file has no name before the job starts: opened for writing (6) and reading (5), its name
     # removed at once, so no answer stands in the work folder by name whatever ends the run (the system frees it
     # once nothing holds it open; that is no erasure). A name not removed: the request is not sent.
-    _i_f="$(umask 077 && mktemp "${WORK:-${TMPDIR:-/tmp}}/out.XXXXXX" 2>/dev/null)" || { into_unsent "$_i_n"; die "can't make a file for a request's output"; }
+    _i_f="$(umask 077 && mktemp "${WORK:-${TMPDIR:-/tmp}}/out.XXXXXX" 2>/dev/null)" || { into_unsent "$_i_n"; die "can't make a file for a request's output: the request is not sent"; }
     # shellcheck disable=SC2094 # one file opened for writing and for reading, on purpose
     { exec 6>"$_i_f" 5<"$_i_f"; } 2>/dev/null || _i_f_open=""
     rm -f "$_i_f" 2>/dev/null
@@ -1480,7 +1485,7 @@ attempt_answer() { # <curl's standard output> <curl's exit status>
   http_answer "$resp" "$2" syscurl
   [[ -z "$HA_INCOMPLETE" ]] || return 0
   if [[ -z "$meta" ]]; then HA_INCOMPLETE="no report of curl's own"; return 0; fi
-  read -r code redirs tls url <<<"$meta"
+  read -r code redirs tls url < <(feed "$meta")
   if ! [[ "$code" =~ ^[0-9]{3}$ && "$redirs" =~ ^[0-9]+$ && "$tls" =~ ^[0-9]+$ ]]; then HA_INCOMPLETE="curl's report not of its form"
   elif [[ "$code" != "$HA_STATUS" ]]; then HA_INCOMPLETE="curl reports HTTP $code, the answer $HA_STATUS"
   elif [[ "$redirs" != 0 ]]; then HA_INCOMPLETE="curl reports a redirect followed"
@@ -1503,7 +1508,7 @@ attempt_body() { # <gh api args…>
         [[ -z "$input" && -z "$body" && -f "${2:-}" ]] || return 1
         input="$(cat "$2")" || return 1
         json_one "$input" 'type == "object"' || return 1
-        input="$(jq -c . <<<"$input")" || return 1
+        input="$(feed "$input" | jq -c .)" || return 1
         shift 2 ;;
       -f | -F)
         [[ -z "$input" && "${2:-}" == *=* ]] || return 1
@@ -1517,11 +1522,11 @@ attempt_body() { # <gh api args…>
           t=string
         fi
         if [[ "$k" == *"[]" ]]; then
-          if [[ "$t" == json ]]; then body="$(jq -c --arg k "${k%\[\]}" --argjson v "$v" '.[$k] += [$v]' <<<"$body")" || return 1
-          else body="$(jq -c --arg k "${k%\[\]}" --arg v "$v" '.[$k] += [$v]' <<<"$body")" || return 1
+          if [[ "$t" == json ]]; then body="$(feed "$body" | jq -c --arg k "${k%\[\]}" --argjson v "$v" '.[$k] += [$v]')" || return 1
+          else body="$(feed "$body" | jq -c --arg k "${k%\[\]}" --arg v "$v" '.[$k] += [$v]')" || return 1
           fi
-        elif [[ "$t" == json ]]; then body="$(jq -c --arg k "$k" --argjson v "$v" '.[$k] = $v' <<<"$body")" || return 1
-        else body="$(jq -c --arg k "$k" --arg v "$v" '.[$k] = $v' <<<"$body")" || return 1
+        elif [[ "$t" == json ]]; then body="$(feed "$body" | jq -c --arg k "$k" --argjson v "$v" '.[$k] = $v')" || return 1
+        else body="$(feed "$body" | jq -c --arg k "$k" --arg v "$v" '.[$k] = $v')" || return 1
         fi
         shift 2 ;;
       *) shift ;;
@@ -1734,7 +1739,7 @@ attempts_settle() { # <test id> — against ATTEMPT_BASE, read whole before the 
     while IFS= read -r t; do
       [[ -n "$t" ]] || continue
       if attempt_observable "$1" "$t" "$ATTEMPT_BASE"; then write_resolved "app gh api $t"; else EV="$EV $t would change nothing it can show: outcome unknown |"; fi
-    done <<<"$ATTEMPT_WRITES"
+    done < <(feed "$ATTEMPT_WRITES")
   fi
 }
 
@@ -1793,7 +1798,7 @@ json_one() { # <text> [jq args…] <test>
   shift
   local f="${*: -1}"
   set -- "${@:1:$(($# - 1))}"
-  jq -e -s "$@" "length == 1 and (.[0] | $f)" >/dev/null 2>&1 <<<"$t"
+  feed "$t" | jq -e -s "$@" "length == 1 and (.[0] | $f)" >/dev/null 2>&1
 }
 
 # shellcheck disable=SC2016 # the $ names in these readers' tests are jq's own variables
@@ -1801,10 +1806,10 @@ state_protection() { # <branch> — {"protected":false}, or {"protected":true,"p
   local b p
   into b owner_gh api "repos/$REPO/branches/$1" 2>/dev/null || return 1
   json_one "$b" --arg n "$1" 'type == "object" and .name == $n and (.protected | type) == "boolean"' || return 1
-  if [[ "$(jq -r .protected <<<"$b")" == false ]]; then printf '{"protected":false}\n'; return 0; fi
+  if [[ "$(feed "$b" | jq -r .protected)" == false ]]; then printf '{"protected":false}\n'; return 0; fi
   into p owner_gh api "repos/$REPO/branches/$1/protection" 2>/dev/null || return 1
   json_one "$p" 'type == "object" and (.enforce_admins.enabled | type) == "boolean" and (.allow_force_pushes.enabled | type) == "boolean" and (.allow_deletions.enabled | type) == "boolean"' || return 1
-  jq -S -c '{protected: true, protection: .}' <<<"$p"
+  feed "$p" | jq -S -c '{protected: true, protection: .}'
 }
 
 # One page of a list as gh api -i printed it (round 118, review-lens round 104 SEC-1; owner), gh having
@@ -1923,9 +1928,9 @@ state_pages() { # <path> <test> <list> <key> [count]
     page_answer "$raw" || return 1
     page="$PA_BODY"
     json_one "$page" --argjson m "$PAGE_SIZE" "($test) and ($list | type == \"array\" and length <= \$m and all(.[]; type == \"object\" and $kt))" || return 1
-    got="$(jq -c "$list" <<<"$page")" || return 1
+    got="$(feed "$page" | jq -c "$list")" || return 1
     if [[ -n "$count" ]]; then
-      t="$(jq -c "$count" <<<"$page")" || return 1
+      t="$(feed "$page" | jq -c "$count")" || return 1
       [[ "$t" =~ ^(0|[1-9][0-9]{0,8})$ && $t -le $((PAGE_MAX * PAGE_SIZE)) ]] || return 1
       [[ -z "$total" || "$t" == "$total" ]] || return 1
       total="$t"
@@ -1941,11 +1946,11 @@ state_pages() { # <path> <test> <list> <key> [count]
     [[ $n -eq 1 || -n "$named" ]] || return 1 # entries after a page that named no next one
     named="$LP_NEXT"
     [[ $n -le $PAGE_MAX ]] || return 1 # an entry on the page after the last one allowed
-    all="$(jq -c --argjson g "$got" '. + $g' <<<"$all")" || return 1
-    jq -e --arg k "$key" '(map(.[$k]) | unique | length) == length' >/dev/null 2>&1 <<<"$all" || return 1
+    all="$(feed "$all" | jq -c --argjson g "$got" '. + $g')" || return 1
+    feed "$all" | jq -e --arg k "$key" '(map(.[$k]) | unique | length) == length' >/dev/null 2>&1 || return 1
   done
   for t in $lasts; do [[ "$t" == $((n - 1)) ]] || return 1; done
-  [[ -z "$count" || "$(jq length <<<"$all")" == "$total" ]] || return 1
+  [[ -z "$count" || "$(feed "$all" | jq length)" == "$total" ]] || return 1
   printf '%s\n' "$all"
 }
 
@@ -1956,13 +1961,13 @@ state_rulesets() {
   local l id one out='[]' start
   start="$(date +%s)"
   into l state_pages "repos/$REPO/rulesets" 'type == "array"' . id || return 1
-  for id in $(jq -r '.[].id' <<<"$l"); do
+  for id in $(feed "$l" | jq -r '.[].id'); do
     [[ $(($(date +%s) - start)) -lt $LIST_SECS ]] || return 1
     into one owner_gh api "repos/$REPO/rulesets/$id" 2>/dev/null || return 1
     json_one "$one" --argjson i "$id" 'type == "object" and .id == $i and (.name | type) == "string" and (.enforcement | type) == "string" and (.target | type) == "string" and (.rules | type) == "array"' || return 1
-    out="$(jq -c --argjson r "$one" '. + [$r]' <<<"$out")" || return 1
+    out="$(feed "$out" | jq -c --argjson r "$one" '. + [$r]')" || return 1
   done
-  jq -S -c 'sort_by(.id)' <<<"$out"
+  feed "$out" | jq -S -c 'sort_by(.id)'
 }
 
 # The repository's settings a PATCH can change (round 116, review-lens round 102 C4 = SEC-2; owner): each
@@ -1980,8 +1985,8 @@ state_repo() {
       and all($s[]; . as $k | $o | has($k) and (.[$k] | type) == "string")
       and all($n[]; . as $k | $o | has($k) and ((.[$k] | type) == "string" or (.[$k] | type) == "null"))
       and all($b[]; . as $k | $o | has($k) and (.[$k] | type) == "boolean")' || return 1
-  jq -S -c --argjson s "$REPO_STRINGS" --argjson n "$REPO_NULLABLE" --argjson b "$REPO_BOOLEANS" \
-    '. as $o | reduce ($s + $n + $b)[] as $f ({}; .[$f] = $o[$f])' <<<"$r"
+  feed "$r" | jq -S -c --argjson s "$REPO_STRINGS" --argjson n "$REPO_NULLABLE" --argjson b "$REPO_BOOLEANS" \
+    '. as $o | reduce ($s + $n + $b)[] as $f ({}; .[$f] = $o[$f])'
 }
 
 # The second throwaway's branches (at least one) and tags, each by its ref with its commit (round 117,
@@ -2011,14 +2016,14 @@ state_refs2() {
   json_one "$h" --arg id "$SHA_ID" "length > 0 and $k" || return 1
   json_one "$t" --arg id "$SHA_ID" --arg re "$REF_NAME" --argjson m "$TAG_MAX" \
     "$k and length <= \$m and all(.[]; .name | test(\$re) and (contains(\"..\") | not))" || return 1
-  for name in $(jq -r '.[].name' <<<"$t"); do # plain names only: no space, newline or glob character
+  for name in $(feed "$t" | jq -r '.[].name'); do # plain names only: no space, newline or glob character
     [[ $(($(date +%s) - start)) -lt $LIST_SECS ]] || return 1
     into one owner_gh api "repos/$REPO2/git/ref/tags/$name" 2>/dev/null || return 1
     json_one "$one" --arg r "refs/tags/$name" --arg n "$name" --arg id "$SHA_ID" --argjson t "$t" \
       'type == "object" and .ref == $r and (.object | type) == "object" and (.object.sha | type) == "string"
         and (.object.sha | test($id))
         and (.object.type == "tag" or (.object.type == "commit" and .object.sha == ($t[] | select(.name == $n) | .commit.sha)))' || return 1
-    out="$(jq -c --argjson o "$one" '. + [{ref: $o.ref, type: $o.object.type, object: $o.object.sha}]' <<<"$out")" || return 1
+    out="$(feed "$out" | jq -c --argjson o "$one" '. + [{ref: $o.ref, type: $o.object.type, object: $o.object.sha}]')" || return 1
   done
   json_one "$out" --argjson t "$t" 'length == ($t | length)' || return 1
   jq -n -S -c --argjson h "$h" --argjson t "$t" --argjson o "$out" \
@@ -2194,26 +2199,26 @@ need_app_identity_try() {
   jwt_call GET app || { try_fail "the app's signed request failed (HTTP $(http_code "${LAST_HTTP:-}"))" "GitHub refused the app's signed request (HTTP ${LAST_HTTP:-none}): $(evidence)"; return 1; }
   local app id owner slug inst got
   app="$LAST_OUT"
-  id="$(jq -r .id <<<"$app" 2>/dev/null)" || id=""
-  owner="$(jq -r .owner.login <<<"$app" 2>/dev/null)" || owner=""
-  slug="$(jq -r .slug <<<"$app" 2>/dev/null)" || slug=""
+  id="$(feed "$app" | jq -r .id 2>/dev/null)" || id=""
+  owner="$(feed "$app" | jq -r .owner.login 2>/dev/null)" || owner=""
+  slug="$(feed "$app" | jq -r .slug 2>/dev/null)" || slug=""
   [[ "$id" == "$APP_ID" ]] || { try_fail "the key's app is not the configured app" "the key belongs to app '$(shown num "$id")', not APP_ID $APP_ID"; return 1; }
   [[ "$owner" == "$OWNER" ]] || { try_fail "the app's owner is not as expected" "the app belongs to '$(shown login "$owner")', not $OWNER"; return 1; }
   [[ "$slug" =~ ^[a-z0-9][a-z0-9-]{0,62}$ ]] || { try_fail "the app's name is not as expected" "the app's name is not of its form"; return 1; }
   # The app's own permissions too, not only the installation's: a change the owner made to the app
   # that awaits the installation's approval shows here first (round 20, C1).
-  got="$(jq -S -c .permissions <<<"$app" 2>/dev/null)" || got=error
+  got="$(feed "$app" | jq -S -c .permissions 2>/dev/null)" || got=error
   [[ "$got" == "$WANT_PERMS" ]] || { try_fail "the app's own permissions are not as expected" "the app itself must ask for exactly $WANT_PERMS (it asks for $(shown perms "$got"))"; return 1; }
   APP_SLUG="$slug"
   APP_BOT="${slug}[bot]"
   jwt_call GET "app/installations?per_page=100" || { try_fail "listing the app's installations failed (HTTP $(http_code "${LAST_HTTP:-}"))" "can't list the app's installations: $(evidence)"; return 1; }
-  inst="$(jq -c --arg o "$OWNER" 'if type == "array" and length == 1 and .[0].account.login == $o then .[0] else empty end' <<<"$LAST_OUT" 2>/dev/null)" || inst=""
+  inst="$(feed "$LAST_OUT" | jq -c --arg o "$OWNER" 'if type == "array" and length == 1 and .[0].account.login == $o then .[0] else empty end' 2>/dev/null)" || inst=""
   [[ -n "$inst" ]] || { try_fail "the app is not installed exactly once, on the owner's account" "the app must be installed exactly once, on $OWNER's account"; return 1; }
-  [[ "$(jq -r .repository_selection <<<"$inst")" == selected ]] || { try_fail "the installation does not use only selected repositories" "the installation must use \"Only select repositories\""; return 1; }
-  [[ "$(jq -r .suspended_at <<<"$inst")" == null ]] || { try_fail "the installation is suspended" "the app's installation is suspended"; return 1; }
-  got="$(jq -S -c .permissions <<<"$inst")"
+  [[ "$(feed "$inst" | jq -r .repository_selection)" == selected ]] || { try_fail "the installation does not use only selected repositories" "the installation must use \"Only select repositories\""; return 1; }
+  [[ "$(feed "$inst" | jq -r .suspended_at)" == null ]] || { try_fail "the installation is suspended" "the app's installation is suspended"; return 1; }
+  got="$(feed "$inst" | jq -S -c .permissions)"
   [[ "$got" == "$WANT_PERMS" ]] || { try_fail "the installation's permissions are not as expected" "the app's permissions must be exactly $WANT_PERMS (they are $(shown perms "$got"))"; return 1; }
-  INSTALLATION_ID="$(jq -r .id <<<"$inst")"
+  INSTALLATION_ID="$(feed "$inst" | jq -r .id)"
   [[ "$INSTALLATION_ID" =~ ^[0-9]+$ ]] || { try_fail "the installation's id is not as expected" "unexpected installation id"; return 1; }
 }
 need_app_identity() { need_app_identity_try || die "$TRY_WHY"; }
@@ -2977,7 +2982,7 @@ protection_of() { # <branch> — approvals codeowners last-push stale enforce-ad
 protection_full() { # <branch>
   local j
   into j owner_gh api "repos/$REPO/branches/$1/protection" 2>/dev/null || { echo error; return; }
-  jq -S -c 'walk(if type == "object" then del(.url) else . end)' <<<"$j" 2>/dev/null || echo error
+  feed "$j" | jq -S -c 'walk(if type == "object" then del(.url) else . end)' 2>/dev/null || echo error
 }
 
 # What protection_full reads after protection_json <enforce_admins> is applied (read from the
@@ -3007,9 +3012,9 @@ protection_diff() { # <got> <want>: whole protections; the listed settings that 
 fields_diff() { # <got> <want>: protection_of lines; the names of the fields that differ
   local -a got_fields want_fields field_names
   local i out=""
-  read -r -a got_fields <<<"$1"
-  read -r -a want_fields <<<"$2"
-  read -r -a field_names <<<"$SEVEN_FIELDS"
+  read -r -a got_fields < <(feed "$1")
+  read -r -a want_fields < <(feed "$2")
+  read -r -a field_names < <(feed "$SEVEN_FIELDS")
   if [[ ${#got_fields[@]} -ne ${#field_names[@]} ]]; then echo "an answer that can't be compared field by field"; return; fi
   for ((i = 0; i < ${#field_names[@]}; i++)); do
     [[ "${got_fields[$i]}" == "${want_fields[$i]}" ]] || out="${out:+$out, }${field_names[$i]}"
@@ -3059,7 +3064,8 @@ verify_phase() { # <phase> — the repository must be exactly in the state that 
       else
         [[ "$r" == 1 ]] || die "phase ruleset needs exactly one ruleset (found $(shown 'num|word' "$r"))"
         into got ruleset_summary
-        { into want want_ruleset && grep -Fxq -- "$got" <<<"$want"; } || die "the ruleset is not one this script installs"
+        into want want_ruleset || die "the ruleset is not one this script installs"
+        feed "$want" | grep -Fx -- "$got" >/dev/null || die "the ruleset is not one this script installs"
       fi
       ;;
     *) die "unknown phase $1" ;;
@@ -3242,26 +3248,25 @@ cmd_reset() {
 }
 
 protection_json() { # <enforce_admins true|false>
-  cat <<EOF
-{
-  "required_status_checks": null,
-  "enforce_admins": $1,
-  "required_pull_request_reviews": {
-    "dismiss_stale_reviews": true,
-    "require_code_owner_reviews": true,
-    "required_approving_review_count": 1,
-    "require_last_push_approval": true
-  },
-  "restrictions": null,
-  "required_linear_history": false,
-  "allow_force_pushes": false,
-  "allow_deletions": false,
-  "block_creations": false,
-  "required_conversation_resolution": false,
-  "lock_branch": false,
-  "allow_fork_syncing": false
-}
-EOF
+  printf '%s\n' \
+    '{' \
+    '  "required_status_checks": null,' \
+    "  \"enforce_admins\": $1," \
+    '  "required_pull_request_reviews": {' \
+    '    "dismiss_stale_reviews": true,' \
+    '    "require_code_owner_reviews": true,' \
+    '    "required_approving_review_count": 1,' \
+    '    "require_last_push_approval": true' \
+    '  },' \
+    '  "restrictions": null,' \
+    '  "required_linear_history": false,' \
+    '  "allow_force_pushes": false,' \
+    '  "allow_deletions": false,' \
+    '  "block_creations": false,' \
+    '  "required_conversation_resolution": false,' \
+    '  "lock_branch": false,' \
+    '  "allow_fork_syncing": false' \
+    '}'
 }
 
 # One branch, for protect and unprotect: sets BRANCH_PROTECTION to unprotected, or protected when
@@ -3355,20 +3360,19 @@ cmd_unprotect() {
 }
 
 ruleset_json() { # <actor_type> <actor_id>
-  cat <<EOF
-{
-  "name": "main: only the owner",
-  "target": "branch",
-  "enforcement": "active",
-  "conditions": { "ref_name": { "include": ["refs/heads/main"], "exclude": [] } },
-  "bypass_actors": [ { "actor_id": $2, "actor_type": "$1", "bypass_mode": "always" } ],
-  "rules": [
-    { "type": "update", "parameters": { "update_allows_fetch_and_merge": false } },
-    { "type": "deletion" },
-    { "type": "non_fast_forward" }
-  ]
-}
-EOF
+  printf '%s\n' \
+    '{' \
+    '  "name": "main: only the owner",' \
+    '  "target": "branch",' \
+    '  "enforcement": "active",' \
+    '  "conditions": { "ref_name": { "include": ["refs/heads/main"], "exclude": [] } },' \
+    "  \"bypass_actors\": [ { \"actor_id\": $2, \"actor_type\": \"$1\", \"bypass_mode\": \"always\" } ]," \
+    '  "rules": [' \
+    '    { "type": "update", "parameters": { "update_allows_fetch_and_merge": false } },' \
+    '    { "type": "deletion" },' \
+    '    { "type": "non_fast_forward" }' \
+    '  ]' \
+    '}'
 }
 
 # The bypass list must hold only the owner. First choice: the owner as a User. If GitHub refuses
@@ -3395,7 +3399,7 @@ cmd_ruleset() {
     die "the ruleset request wasn't answered as made (its outcome is unknown; not sent again): check $REPO's rulesets on GitHub before running this again: $(evidence)"
   fi
   local rid back sent sum
-  rid="$(jq -r .id <<<"$LAST_OUT")"
+  rid="$(feed "$LAST_OUT" | jq -r .id)"
   [[ "$rid" =~ ^[0-9]+$ ]] || die "the ruleset's id isn't a number (its outcome is unknown): check $REPO's rulesets on GitHub"
   say "ruleset created with bypass: the owner (User $uid)"
   verify_phase ruleset
@@ -3416,9 +3420,9 @@ cmd_ruleset() {
 # actors (each its id, type and mode) in a fixed order. Nothing if it isn't one JSON object.
 ruleset_form() { # <ruleset JSON>
   json_one "$1" 'type == "object"' || return 1
-  jq -S -c '{name, target, enforcement, conditions,
+  feed "$1" | jq -S -c '{name, target, enforcement, conditions,
     rules: ((.rules // []) | map({type} + (if (.parameters // null) != null then {parameters} else {} end)) | sort_by(.type)),
-    bypass_actors: ((.bypass_actors // []) | map({actor_id, actor_type, bypass_mode}) | sort_by(.actor_type, .actor_id))}' <<<"$1"
+    bypass_actors: ((.bypass_actors // []) | map({actor_id, actor_type, bypass_mode}) | sort_by(.actor_type, .actor_id))}'
 }
 
 cmd_actions_setting() {
@@ -4185,7 +4189,7 @@ t_A2() {
   # Only the exact branch counts, never a look-alike branch or tag (round 70, C1, SEC-1). Round 117
   # (owner): read as the baseline reads them (state_refs2, the bounded lists), not probe_refs.
   into before state_refs2 2>/dev/null || before=""
-  if [[ -z "$before" ]] || ! jq -e --arg r "refs/heads/$A2_BRANCH" '.heads | any(.ref == $r)' >/dev/null 2>&1 <<<"$before"; then
+  if [[ -z "$before" ]] || ! feed "$before" | jq -e --arg r "refs/heads/$A2_BRANCH" '.heads | any(.ref == $r)' >/dev/null 2>&1; then
     setup_fail_p A2 "could not read $REPO2's branches and tags, or $A2_BRANCH is missing"
     return
   fi
@@ -4533,7 +4537,7 @@ probe_token() { # <label> <request json> <narrowed|whole> <permissions json> —
   # Its expiry, from GitHub's answer: in the future, and at most an hour away (with a minute's
   # leeway for the clocks).
   local exp at now
-  exp="$(jq -r '.expires_at // empty' <<<"$MINT_ANSWER" 2>/dev/null)" || exp=""
+  exp="$(feed "$MINT_ANSWER" | jq -r '.expires_at // empty' 2>/dev/null)" || exp=""
   at="$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' "$exp" +%s 2>/dev/null)" || at=""
   now="$(date +%s)"
   if [[ ! "$at" =~ ^[0-9]+$ ]] || [[ $at -le $now || $at -gt $((now + 3660)) ]]; then
@@ -4586,8 +4590,8 @@ report_unreceived() {
     at="${line%% *}" req="${line#* }"
     UNRECEIVED_LABELS="$UNRECEIVED_LABELS $label"
     # At most what was asked; a request that names none asks for the installation's.
-    repos="$(jq -r 'if .repositories then (.repositories | join(", ")) else empty end' <<<"$req" 2>/dev/null)" || repos=""
-    perms="$(jq -S -c '.permissions // empty' <<<"$req" 2>/dev/null)" || perms=""
+    repos="$(feed "$req" | jq -r 'if .repositories then (.repositories | join(", ")) else empty end' 2>/dev/null)" || repos=""
+    perms="$(feed "$req" | jq -S -c '.permissions // empty' 2>/dev/null)" || perms=""
     # (Defaults set apart: bash 3.2 misreads an apostrophe inside a quoted ${x:-...}.)
     [[ -n "$repos" ]] || repos="every repository the installation is on"
     [[ -n "$perms" ]] || perms="the installation's $WANT_PERMS"
@@ -4606,7 +4610,7 @@ report_unreceived() {
       continue
     fi
     say "TOKEN $label possibly issued, never received: its request got no complete answer, so this run can't revoke or check it.$capped If GitHub issued it, it carries at most: repositories $repos; permissions $perms; its expiry is unknown: GitHub gives such a token one hour from when it issues it, and this run doesn't know whether or when that was ($sent). This run does not ask for it again"
-  done <<<"$UNRECEIVED"
+  done < <(feed "$UNRECEIVED")
   UNRECEIVED=""
 }
 
@@ -4770,7 +4774,7 @@ probe_refs_same() { # 1 (and both shown) if they changed since the run began, or
 # exact names and objects stay in memory, for the comparison alone.
 refs_summary() { # <state>
   local n
-  n="$(jq -r '"\(.heads | length) branches, \(.tags | length) tags"' <<<"$1" 2>/dev/null)" || n=""
+  n="$(feed "$1" | jq -r '"\(.heads | length) branches, \(.tags | length) tags"' 2>/dev/null)" || n=""
   printf '%s, sha256 %s' "${n:-not counted}" "$(printf '%s' "$1" | shasum -a 256 | cut -d' ' -f1)"
 }
 
@@ -4881,7 +4885,7 @@ cmd_a2_probe() {
   # ref among the heads state_refs2 read.
   probe_refs
   REFS_BEFORE="$PROBE_REFS"
-  if [[ -z "$REFS_BEFORE" ]] || ! jq -e --arg r "refs/heads/$A2_BRANCH" '.heads | any(.ref == $r)' >/dev/null 2>&1 <<<"$REFS_BEFORE"; then
+  if [[ -z "$REFS_BEFORE" ]] || ! feed "$REFS_BEFORE" | jq -e --arg r "refs/heads/$A2_BRANCH" '.heads | any(.ref == $r)' >/dev/null 2>&1; then
     REFS_BEFORE=""
     probe_stop "can't read $REPO2's branches and tags, or $A2_BRANCH is missing"
   fi
@@ -4920,22 +4924,22 @@ readonly DISPOSABLE_NAME=FRG26_DISPOSABLE # made and deleted by S2c (its delete 
 readonly S2_WORKFLOW=.github/workflows/frg26-s2.yml
 
 s2_workflow() {
-  cat <<'EOF'
-name: frg26-s2
-on:
-  push:
-    branches: [main, 'frg26-s2-*']
-permissions: {}
-jobs:
-  deploy:
-    runs-on: ubuntu-latest
-    environment: frg26-test
-    steps:
-      - name: Report the dummy value's length only
-        env:
-          V: ${{ secrets.FRG26_DUMMY }}
-        run: echo "FRG26-S2 value length ${#V}"
-EOF
+  # shellcheck disable=SC2016 # the workflow's own expressions, written as they are
+  printf '%s\n' \
+    'name: frg26-s2' \
+    'on:' \
+    '  push:' \
+    "    branches: [main, 'frg26-s2-*']" \
+    'permissions: {}' \
+    'jobs:' \
+    '  deploy:' \
+    '    runs-on: ubuntu-latest' \
+    '    environment: frg26-test' \
+    '    steps:' \
+    "      - name: Report the dummy value's length only" \
+    '        env:' \
+    '          V: ${{ secrets.FRG26_DUMMY }}' \
+    '        run: echo "FRG26-S2 value length ${#V}"'
 }
 
 # The Environment exactly as env-setup makes it: the owner the only reviewer, self-review
@@ -5018,7 +5022,7 @@ run_log_value() { # <run id> — yes (the job printed the dummy value's length),
   # log couldn't be read: that is not "no value", round 13)
   local log
   into log owner_gh run view "$1" --repo "$REPO" --log 2>/dev/null || { echo error; return; }
-  if grep -Fq "FRG26-S2 value length ${#DUMMY_VALUE}" <<<"$log"; then echo yes; else echo no; fi
+  if feed "$log" | grep -F "FRG26-S2 value length ${#DUMMY_VALUE}" >/dev/null; then echo yes; else echo no; fi
 }
 
 # GitHub's own word on whether the owner may approve the run's waiting deployment.
@@ -5045,7 +5049,8 @@ deploy_job() { # <run id> — "check-run-id steps-run conclusion" of the run's d
 # Unconfirmed (the docs don't quote it): if it differs, S2a reads inconclusive and stops the run.
 policy_rejected() { # <check-run id>
   local m
-  into m owner_gh api "repos/$REPO/check-runs/$1/annotations" --jq '.[].message' 2>/dev/null && grep -Eiq 'not allowed to deploy' <<<"$m"
+  into m owner_gh api "repos/$REPO/check-runs/$1/annotations" --jq '.[].message' 2>/dev/null || return 1
+  feed "$m" | grep -Ei 'not allowed to deploy' >/dev/null
 }
 
 # The ids of S2 runs not yet completed (queued, in progress, waiting…), every page; fails if the
@@ -5314,7 +5319,7 @@ s2_json() { # <path> — one read as the owner, its JSON kept in S2_J (not said)
   local j
   S2_J=""
   into j owner_gh api "repos/$REPO/$1" 2>/dev/null || return 1
-  jq -e . >/dev/null 2>&1 <<<"$j" || return 1
+  feed "$j" | jq -e . >/dev/null 2>&1 || return 1
   S2_J="$j"
 }
 
@@ -5339,14 +5344,14 @@ s2_json_page() { # <path>
     esac
   done
   [[ -z "$head" ]] || return 1
-  jq -e . >/dev/null 2>&1 <<<"$rest" || return 1
+  feed "$rest" | jq -e . >/dev/null 2>&1 || return 1
   S2_J="$rest"
 }
 
 S2_SHA="" S2_ACTOR="" # the commit and the run's actor s2_reading wants
 
 s2_fields() { # <jq filter> — the kept fields of S2_J, or [unreadable]
-  jq -r --arg env "$ENV_NAME" --arg owner "$OWNER" --arg sha "$S2_SHA" --arg actor "$S2_ACTOR" "$S2_JQ $1" <<<"$S2_J" 2>/dev/null || echo "[unreadable]"
+  feed "$S2_J" | jq -r --arg env "$ENV_NAME" --arg owner "$OWNER" --arg sha "$S2_SHA" --arg actor "$S2_ACTOR" "$S2_JQ $1" 2>/dev/null || echo "[unreadable]"
 }
 
 # One reading of a run, its pending deployments, the deployments for its commit and the Environment
@@ -5443,7 +5448,7 @@ s2_approved_check() { # <run id> <sha> <actor> <Environment id> <deployment>
   local parts
   S2_WHY=""
   if s2_read_ok run "$S2R_RUN"; then
-    read -r -a parts <<<"$S2R_RUN"
+    read -r -a parts < <(feed "$S2R_RUN")
     s2_want run "${parts[0]:-} ${parts[2]:-} ${parts[3]:-} ${parts[4]:-} ${parts[5]:-} ${parts[6]:-}" "$1 $2 $3 push main frg26-s2"
     [[ "${parts[1]:-}" != "[other]" && "${parts[1]:-}" != null && -n "${parts[1]:-}" ]] || s2_why "run status '${parts[1]:-}': not on GitHub's list"
   fi
@@ -5481,7 +5486,8 @@ S2D_MISSING=""    # which of the criteria for a refusal didn't hold, "; "-separa
 # when it decompresses an answer itself. Round 149 (owner): no file stands by name. Its output goes to
 # into's (nameless) file as it comes; its error output to a file of this job's own, made nameless the
 # same way before the request is sent, then copied after the output between two of S2D_MARK, the run's
-# own random mark, which no answer can know. A name not removed: the request is not sent ("unsent").
+# own random mark, which no answer can know; the second only once it is read back whole (round 150).
+# A name not removed: the request is not sent ("unsent").
 s2d_post() { # <run id> <Environment id>
   local ERR_KEPT=1 f opened=1 rc=0 # its error output kept, for s2d_approve to judge (rounds 147, 149)
   f="$(umask 077 && mktemp "$WORK/s2d.XXXXXX" 2>/dev/null)" || { printf '%sunsent' "$S2D_MARK"; return 1; }
@@ -5497,9 +5503,14 @@ s2d_post() { # <run id> <Environment id>
     -F "environment_ids[]=$2" -f state=approved -f comment="FRG-26 S2d approval attempt" 2>&6 || rc=$?
   exec 6>&-
   printf '%s' "$S2D_MARK"
-  cat <&5
-  exec 5<&-
-  printf '%s' "$S2D_MARK"
+  # Round 150 (review round 135's C1 = SEC-2): the last mark only after a read back that succeeded, so
+  # error output read only in part is never taken as whole.
+  if cat <&5; then
+    exec 5<&-
+    printf '%s' "$S2D_MARK"
+  else
+    exec 5<&-
+  fi
   return "$rc"
 }
 
@@ -5533,8 +5544,8 @@ s2d_approve() { # <run id> <Environment id>
   S2D_RETRY="$HA_RETRY" S2D_INCOMPLETE="$HA_INCOMPLETE" body="$HA_BODY" length="$HA_LENGTH"
   if [[ -z "$S2D_INCOMPLETE" && "$out" != *"$S2D_MARK"*"$S2D_MARK" ]]; then S2D_INCOMPLETE="the output was not read to its end"; fi
   out=""
-  if jq -e . >/dev/null 2>&1 <<<"$body"; then
-    S2D_ANSWER="$(jq -r --arg words "$S2D_WORDS" '
+  if feed "$body" | jq -e . >/dev/null 2>&1; then
+    S2D_ANSWER="$(feed "$body" | jq -r --arg words "$S2D_WORDS" '
       def msg: . as $m | if $m == null then "none" elif ($m | type) != "string" then "[other]"
         elif ([ "Validation Failed", "Not Found", "Forbidden", "Server Error", "Bad credentials",
                 "Resource not accessible by integration" ] | any(. == $m)) then $m
@@ -5544,9 +5555,9 @@ s2d_approve() { # <run id> <Environment id>
         (.message | msg) as $mc
         | "error, message \($mc), errors \(if .errors == null then "none" elif .errors == $words then "GitHub'"'"'s words of 2026-11-20" else "other text (not kept)" end)"
       elif type == "array" then "a list of \(length), ids \([.[] | (try .id catch null) | if type == "number" and . == floor and . >= 0 and . < 1e15 then tostring else "[other]" end] | join(",") | if . == "" then "none" else . end)"
-      else "JSON of another kind (not kept)" end' <<<"$body" 2>/dev/null)" || S2D_ANSWER="[other]"
+      else "JSON of another kind (not kept)" end' 2>/dev/null)" || S2D_ANSWER="[other]"
     # Round 149 (owner): only whether the errors are GitHub's words, never their text.
-    S2D_ERRORS="$(jq -r --arg words "$S2D_WORDS" 'if type == "object" then (.errors | if type == "string" then . elif type == "array" then map(if type == "string" then . else (.message // tostring) end) | join("; ") else "" end) else "" end | if . == $words then "words" else "other" end' <<<"$body" 2>/dev/null)" || S2D_ERRORS=other
+    S2D_ERRORS="$(feed "$body" | jq -r --arg words "$S2D_WORDS" 'if type == "object" then (.errors | if type == "string" then . elif type == "array" then map(if type == "string" then . else (.message // tostring) end) | join("; ") else "" end) else "" end | if . == $words then "words" else "other" end' 2>/dev/null)" || S2D_ERRORS=other
   elif [[ -z "$body" ]]; then
     S2D_ANSWER="empty"
   else
@@ -5663,7 +5674,7 @@ t_S2a() {
   if [[ "$RUN" == *" waiting "* ]]; then OBS=allowed
   else
     into job deploy_job "$id"
-    read -r jid steps concl <<<"$job"
+    read -r jid steps concl < <(feed "$job")
     if [[ "$concl" == failure && "$steps" == 0 && "$jid" =~ ^[0-9]+$ ]] && policy_rejected "$jid"; then OBS=refused
     else
       into logv run_log_value "$id"
@@ -6006,11 +6017,11 @@ cmd_suspend_check() {
   make_jwt
   jwt_call GET "app/installations?per_page=100" || die "can't list the app's installations: $(evidence)"
   local inst sus
-  inst="$(jq -c --arg o "$OWNER" '[.[] | select(.account.login == $o)] | if length == 1 then .[0] else empty end' <<<"$LAST_OUT" 2>/dev/null)" || inst=""
+  inst="$(feed "$LAST_OUT" | jq -c --arg o "$OWNER" '[.[] | select(.account.login == $o)] | if length == 1 then .[0] else empty end' 2>/dev/null)" || inst=""
   [[ -n "$inst" ]] || die "the app must still be installed (suspended) on $OWNER's account"
-  sus="$(jq -r .suspended_at <<<"$inst")"
+  sus="$(feed "$inst" | jq -r .suspended_at)"
   [[ "$sus" != null ]] || die "the installation is not suspended: suspend it first"
-  INSTALLATION_ID="$(jq -r .id <<<"$inst")"
+  INSTALLATION_ID="$(feed "$inst" | jq -r .id)"
   # An earlier observation must never be judged as this one: it is cleared first, and this one must
   # be stored, or the step stops (round 17, C1).
   state_set E1 "pending HTTP-none" || die "can't write $STATE, where this step's observation is kept"
@@ -6093,7 +6104,7 @@ cmd_uninstall_check() {
   make_jwt
   jwt_call GET "app/installations?per_page=100" || die "can't list the app's installations: $(evidence)"
   local n
-  n="$(jq --arg o "$OWNER" '[.[] | select(.account.login == $o)] | length' <<<"$LAST_OUT" 2>/dev/null)" || n=error
+  n="$(feed "$LAST_OUT" | jq --arg o "$OWNER" '[.[] | select(.account.login == $o)] | length' 2>/dev/null)" || n=error
   [[ "$n" == 0 ]] || die "the app is still installed on $OWNER's account ($n installations): uninstall it first"
   use_held uninstall final
   held_reading E2 "a token issued before the uninstall: $HELD_RESULT (issued $HELD_AGE s earlier)"

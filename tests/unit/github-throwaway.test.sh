@@ -4051,6 +4051,12 @@ last line, no newline" "the answer read back (-b)"
   assert_contains "$out" "the request is not sent"
   [[ ! -e "$T_TMP/ran" ]] || _t_fail "the request was sent with its file's name left"
   unset -f rm
+  # No file can be made: the request is not sent, and its message says so (round 150; review round 135's C2).
+  mktemp() { return 1; }
+  out="$(into out ran 2>&1)" && _t_fail "into went on without a file"
+  unset -f mktemp
+  assert_contains "$out" "can't make a file for a request's output: the request is not sent"
+  [[ ! -e "$T_TMP/ran" ]] || _t_fail "the request was sent without a file"
   # An answer that can't be read still leaves its write unknown (no stand-in can lose a nameless file's answer).
   WRITES_OUT="" WRITES_UNKNOWN="" IR_WRITE=1 IR_WHAT="a write"
   write_out "a write"
@@ -4059,6 +4065,56 @@ last line, no newline" "the answer read back (-b)"
   assert_eq "$WRITES_OUT" "" "the write still out"
   WRITES_UNKNOWN=""
   end_stand_in_run
+}
+
+# Round 150 (owner, 2026-12-24; review round 135's C1 = SEC-2): gh's error output read back only in part is never
+# taken as whole, so a rate-limit line past the cut can't be missed: S2d is inconclusive, its write unknown.
+test_s2d_takes_no_error_output_read_in_part_as_whole() {
+  s2d_stubs
+  local out err
+  err="$S2D_GH_ERR"$'\n'"API rate limit exceeded for installation ID 1."
+  s2d_post_answer 'HTTP/2.0 422 Unprocessable Entity' 1 "$S2D_422" "$err"
+  out="$(t_S2d)"
+  assert_contains "$out" "rate-limit signs: rate-limit words;" "read whole: its later line seen"
+  # The same error output, its read back failing after the first line.
+  s2d_fixtures
+  s2d_post_answer 'HTTP/2.0 422 Unprocessable Entity' 1 "$S2D_422" "$err"
+  # A stand-in cat on PATH: a plain cat whose input begins with gh's first error line (s2d_post's read
+  # back) prints that line, then fails.
+  mkdir -p "$T_TMP/cutbin"
+  rm -f "$T_TMP/cut-hit"
+  # shellcheck disable=SC2016 # the stand-in's own script, single-quoted on purpose
+  printf '%s\n' '#!/bin/bash' \
+    'if [ $# -eq 0 ]; then' \
+    '  IFS= read -r l || { printf "%s" "$l"; exit 0; }' \
+    '  printf "%s\n" "$l"' \
+    '  if [ "$l" = "$CUT_LINE" ]; then : >"$CUT_HIT"; exit 1; fi' \
+    'fi' \
+    'exec /bin/cat "$@"' >"$T_TMP/cutbin/cat"
+  chmod +x "$T_TMP/cutbin/cat"
+  WRITES_UNKNOWN=""
+  CUT_LINE="$S2D_GH_ERR" CUT_HIT="$T_TMP/cut-hit" PATH="$T_TMP/cutbin:$PATH"
+  export CUT_LINE CUT_HIT
+  t_S2d >"$T_TMP/s2d-said"
+  PATH="${PATH#"$T_TMP/cutbin:"}"
+  [[ -e "$T_TMP/cut-hit" ]] || _t_fail "the read back was not cut after gh's first error line"
+  out="$(cat "$T_TMP/s2d-said")"
+  assert_contains "$out" "RESULT S2d permissions FAIL attempt=inconclusive"
+  assert_not_contains "$out" "S2d permissions PASS"
+  assert_contains "$out" "the answer is not shown complete (the output was not read to its end)"
+  assert_contains "$WRITES_UNKNOWN" "pending_deployments (no complete answer: the output was not read to its end)"
+  WRITES_UNKNOWN=""
+  end_stand_in_run
+}
+
+# Round 150 (owner, 2026-12-24; review round 135's SEC-1): bash 3.2 keeps a here-string's text in a temporary file,
+# named while it is written; a pipe is never a file. The script has no here-string or here-document anywhere.
+test_the_script_has_no_here_string_or_here_document() {
+  local found
+  assert_eq "$(/bin/bash -c 'if [ -f /dev/stdin ]; then echo a-file; fi <<<x')" a-file "bash 3.2's here-string"
+  assert_eq "$(printf x | /bin/bash -c 'if [ -p /dev/stdin ]; then echo a-pipe; fi')" a-pipe "a pipe"
+  found="$(grep -n '<<' "$GT" | grep -Ev '^[0-9]+:[[:space:]]*#')"
+  assert_eq "$found" "" "a here-string or here-document in the script"
 }
 
 # Round 148 (owner; review round 133's C1): a permission name is shown only if it is one of the script's own; any

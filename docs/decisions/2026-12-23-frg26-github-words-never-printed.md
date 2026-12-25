@@ -6,7 +6,8 @@
 - **Owner's choices:** "Fix: never print their words (Recommended)", then "One rule everywhere (Recommended)"; round
   148 (review round 133): "Empty them after reading (Recommended)", "Only the script's 10 names (Recommended)";
   round 149 (review round 134): "Check and clean on stop", "Keep only the result", "Empty via the open file", then
-  "Nameless files" (each "(Recommended)"; the last replaces the first and third, see rule 4).
+  "Nameless files" (each "(Recommended)"; the last replaces the first and third, see rule 4); round 150 (review round
+  135): "None anywhere (Recommended)" (rule 5).
 
 ## Why
 
@@ -37,6 +38,11 @@ know could therefore reach the chat (rule 10).
    then their names removed, before the request is sent; the request writes, and the run reads, through the open
    handles. Whatever ends the run, even a forced kill, the system frees them once nothing holds them open. A name
    that can't be removed: the request is not sent, with a fixed message. The clean-up deletes nothing (round 107).
+   S2d's error output counts as read whole only when its read back succeeded (round 150).
+5. Text reaches a command only through a pipe (round 150): bash 3.2 keeps a here-string's or a here-document's text
+   in a temporary file, made under a name and written before it is read, so the script has neither, anywhere (a test
+   fails if one comes back). `feed` prints the text into a pipe, or into a process substitution where the reader
+   must stay in the run's own shell (`read`, `while` loops).
 
 No verdict changes: verdicts read the answers themselves (`LAST_OUT`, the parsed headers, the kept error output),
 never what is printed. The messages say less.
@@ -47,7 +53,8 @@ A shape is not a proof: a credential that happens to have a value's shape (for e
 digits, under 40 characters, in a field that holds a login) would still be printed. The owner chose these shapes.
 
 While the run (or a request's job) lives, an answer sits on disk in a nameless file; freeing it is not an erasure.
-This narrows, and does not close, round 127f's token-on-disk live-use blocker.
+Rule 5 keeps the run's own text out of the shell's temporary files; what the programs the run starts (gh, git, curl,
+jq) do with their input is not covered. This narrows, and does not close, round 127f's token-on-disk live-use blocker.
 
 ## Scope
 
