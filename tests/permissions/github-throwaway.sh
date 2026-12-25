@@ -338,10 +338,14 @@ feed() { printf '%s\n' "$1" 2>/dev/null; } # <text> — the text, then a newline
 # reads text, line by line: 0 it does, 1 it doesn't, 2 the check could not be made, never taken as either. A matcher
 # stopping at its match made the writer fail with SIGPIPE, which pipefail counted as no match. lit (a literal),
 # line (a whole line, literal), ere and ere-i (an extended regex; case kept or ignored) are matched in the shell
-# itself, with no pipe; such a regex only of letters, digits, spaces and | ( ) [ ] : _ - (no anchor, dot, backslash
-# or "[^"), which can't reach past a line's end there, as grep's can't. grep (an extended regex needing grep's
-# lines) goes through grep: its status decides, the writer's failure counted only as the SIGPIPE of a grep that
-# stopped at its match; any other failure of either, 2. bash's own nocasematch is left as it was.
+# itself, with no pipe. The shell takes ere and ere-i only for a restricted subset of patterns, not as an equal of
+# grep for every regex: letters, digits, spaces and | ( ) [ ] : _ - only (no anchor, dot, backslash or "[^"), and
+# no class name ("[:", round 152, review round 137's C1: bash's [[:space:]] matches a line's end, grep's doesn't);
+# any other pattern is 2, never matched otherwise. grep (an extended regex needing grep's lines) goes through
+# grep -E -c, which has no early-exit option; both statuses are taken at once, and only the writer's 0 with grep's
+# 0 or 1 is an answer: the writer's 141 (a grep that stopped anyway) or any other failure of either is 2 (round
+# 152, review round 137's SEC-1: a 141 alone doesn't show why the writer stopped). bash's own nocasematch is left
+# as it was.
 readonly TEXT_ERE_SAFE='^[][A-Za-z0-9 |():_-]+$'
 text_has() { # <lit|line|ere|ere-i|grep> <pattern> <text>
   local how="$1" pat="$2" t="$3" rc=0 nc="" st
@@ -352,7 +356,7 @@ text_has() { # <lit|line|ere|ere-i|grep> <pattern> <text>
     lit) [[ "$t" == *"$pat"* ]] || rc=1 ;;
     line) [[ $'\n'"$t"$'\n' == *$'\n'"$pat"$'\n'* ]] || rc=1 ;;
     ere | ere-i)
-      if [[ "$pat" =~ $TEXT_ERE_SAFE ]]; then
+      if [[ "$pat" =~ $TEXT_ERE_SAFE && "$pat" != *"[:"* ]]; then
         [[ "$how" == ere ]] || shopt -s nocasematch
         # shellcheck disable=SC2319 # the match's own status: 1 none, 2 a regex bash can't compile
         [[ "$t" =~ $pat ]] || rc=$?
@@ -361,10 +365,10 @@ text_has() { # <lit|line|ere|ere-i|grep> <pattern> <text>
       fi
       ;;
     grep)
-      feed "$t" | grep -E -- "$pat" >/dev/null 2>&1 # text_has: the one piped check
+      feed "$t" | grep -E -c -- "$pat" >/dev/null 2>&1 # text_has: the one piped check
       st="${PIPESTATUS[*]}"
       case "$st" in
-        "0 0" | "141 0") rc=0 ;;
+        "0 0") rc=0 ;;
         "0 1") rc=1 ;;
         *) rc=2 ;;
       esac

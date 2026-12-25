@@ -4129,9 +4129,9 @@ t_early_grep() {
 }
 
 # Round 151 (owner, 2026-12-24; review round 136's C1): one check for text the run already holds, as grep reads it,
-# line by line: 0 a match, 1 none, 2 the check could not be made. Matched in the shell itself where that keeps
-# grep's meaning; else through grep, whose status decides, the writer's failing counted only as the SIGPIPE of a
-# matcher that stopped at its match.
+# line by line: 0 a match, 1 none, 2 the check could not be made. Matched in the shell itself for a restricted set
+# of patterns; else through grep -c, whose status decides, with the writer's 0 only: any failure of the writer, 141
+# too, is 2 (round 152; review round 137's C1 and SEC-1).
 test_text_has_tells_a_match_no_match_and_an_error() {
   load
   local big
@@ -4160,6 +4160,11 @@ test_text_has_tells_a_match_no_match_and_an_error() {
   text_has ere 'rate (limit' x; assert_eq "$?" 2 "ere: a regex bash can't compile"
   text_has ere '^x' x; assert_eq "$?" 2 "ere: an anchor, which would not keep grep's lines"
   text_has ere 'a.b' 'a b'; assert_eq "$?" 2 "ere: a dot, which would not keep grep's lines"
+  # A class name, which bash matches across a line's end and grep doesn't (round 152; review round 137's C1).
+  text_has grep 'a[[:space:]]b' $'a\nb'; assert_eq "$?" 1 "grep: [[:space:]] never across a line's end"
+  text_has ere 'a[[:space:]]b' $'a\nb'; assert_eq "$?" 2 "ere: [[:space:]], which would not keep grep's lines"
+  text_has ere-i 'a[[:cntrl:]]b' $'a\nb'; assert_eq "$?" 2 "ere-i: [[:cntrl:]], which would not keep grep's lines"
+  text_has ere 'x[[:blank:]]y' 'x y'; assert_eq "$?" 2 "ere: any class name, even one within a line"
   text_has grep 'rate (limit' x; assert_eq "$?" 2 "grep: its own error"
   text_has lit '' x; assert_eq "$?" 2 "an empty pattern"
   text_has line $'a\nb' a; assert_eq "$?" 2 "a pattern of two lines"
@@ -4171,22 +4176,28 @@ test_text_has_tells_a_match_no_match_and_an_error() {
   shopt -u nocasematch
   text_has ere-i 'ABC' abc; assert_eq "$?" 0 "ere-i: a match"
   ! shopt -q nocasematch || _t_fail "nocasematch left set"
-  # A matcher that stops at once: the writer's SIGPIPE, with its match, is a match; with no match, or any other
-  # failure of the writer, the check could not be made.
+  # Only a writer's 0 counts (round 152; review round 137's SEC-1): grep -c has no early-exit option, but a matcher
+  # that stops anyway fails the writer, and that, or any failure of the writer, even its 141, is a check that could
+  # not be made.
   mkdir -p "$T_TMP/sbin"
   # shellcheck disable=SC2016 # the stand-in's own script, single-quoted on purpose
   printf '%s\n' '#!/bin/bash' 'exit "$STAND_RC"' >"$T_TMP/sbin/grep"
   chmod +x "$T_TMP/sbin/grep"
   (
+    _T_CUR_FAILED=0 # this part's own; a subshell's failure is passed out by its status (round 152)
     PATH="$T_TMP/sbin:$PATH"
-    STAND_RC=0 text_has grep 'x' "$big"; assert_eq "$?" 0 "grep stopping at its match: the writer's SIGPIPE"
-    STAND_RC=1 text_has grep 'x' "$big"; assert_eq "$?" 2 "grep stopping early with no match"
+    STAND_RC=0 text_has grep 'x' "$big"; assert_eq "$?" 2 "a matcher stopping at once with a match: the writer's SIGPIPE"
+    STAND_RC=1 text_has grep 'x' "$big"; assert_eq "$?" 2 "a matcher stopping at once with no match"
     STAND_RC=2 text_has grep 'x' "$big"; assert_eq "$?" 2 "grep's own error"
-  )
+    exit "$_T_CUR_FAILED"
+  ) || _t_fail "the stand-in matcher's part"
   # The writer failing otherwise.
   feed() { printf '%s\n' "$1"; return 3; }
   text_has grep 'x' 'x'; assert_eq "$?" 2 "a writer's failure with a match"
   text_has grep 'y' 'x'; assert_eq "$?" 2 "a writer's failure with no match"
+  feed() { printf '%s\n' "$1"; return 141; }
+  text_has grep 'x' 'x'; assert_eq "$?" 2 "a writer's 141 with a match, its text read whole"
+  text_has grep 'y' 'x'; assert_eq "$?" 2 "a writer's 141 with no match"
 }
 
 # Round 151 (owner, 2026-12-24; review round 136's C1): an early match followed by a megabyte is never missed, so a
@@ -4210,12 +4221,18 @@ test_an_early_match_in_a_large_answer_is_never_missed() {
   # classify_push: the refusal's words first.
   LAST_RC=1 LAST_OUT="remote: error: GH006: Protected branch update failed"$'\n'"$big"
   assert_eq "$(classify_push)" refused "classify_push with the refusal's words first"
-  # A matcher that stops at its first match, as a grep may when its output is dropped.
+  # answer_expected: its line first, then a megabyte, through grep -c (round 152).
+  answer_expected 'text:^[0-9a-f]{40}$' "$(printf 'a%.0s' $(seq 1 40))"$'\n'"$big" || _t_fail "answer_expected missed its line"
+  # A matcher that stops at its first match, as a grep may when its output is dropped: token_refusal (matched in
+  # the shell) is not misled; answer_expected (through grep) never settles on the writer's failing (round 152).
   (
+    # shellcheck disable=SC2030 # this part's own, passed out by its status
+    _T_CUR_FAILED=0 # this part's own; a subshell's failure is passed out by its status (round 152)
     t_early_grep
     ! token_refusal 403 "API rate limit exceeded"$'\n'"$big" || _t_fail "token_refusal on a rate limit"
-    answer_expected 'text:^[0-9a-f]{40}$' "$(printf 'a%.0s' $(seq 1 40))"$'\n'"$big" || _t_fail "answer_expected missed its line"
-  )
+    ! answer_expected 'text:^[0-9a-f]{40}$' "$(printf 'a%.0s' $(seq 1 40))"$'\n'"$big" || _t_fail "answer_expected settled on a writer's failure"
+    exit "$_T_CUR_FAILED"
+  ) || _t_fail "the early-stopping matcher's part"
   # S2d: rate-limit words on the first line of GitHub's body, then 256 KB (a megabyte takes minutes to read
   # through S2d); every other criterion met.
   s2d_stubs
