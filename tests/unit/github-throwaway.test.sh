@@ -3981,17 +3981,83 @@ test_gh_and_git_error_words_reach_only_a_caller_that_keeps_them() {
   assert_contains "$LAST_OUT" "$sec" "git's error line not kept for its caller"
 }
 
-# Round 148 (owner, 2026-12-24; review round 133's SEC-1 = C2): S2d's files are emptied once read, so neither GitHub's
-# answer nor gh's error text stays in the work folder; its verdict unchanged.
+# Rounds 148-149 (owner, 2026-12-24; review rounds 133-134): S2d keeps no file of its own: its answer comes through
+# into's (nameless) file, gh's error text through its job's memory; no answer file stands in the work folder by name,
+# and neither the errors' text nor the body is kept once judged. Its verdict unchanged.
 test_s2d_leaves_no_answer_in_its_files() {
   s2d_stubs
   local sec out
   sec="$(unknown_cred)"
   s2d_post_answer 'HTTP/2.0 422 Unprocessable Entity' 1 "{\"message\":\"$sec\",\"errors\":\"$sec\"}" "gh: $sec (HTTP 422)"
-  out="$(t_S2d)"
+  t_S2d >"$T_TMP/s2d-said"
+  out="$(cat "$T_TMP/s2d-said")"
   assert_contains "$out" "S2D approval: HTTP 422 (exit 1);"
+  assert_contains "$out" "gh's error line: other"
   assert_not_contains "$out" "$sec" "an unknown credential shown"
-  assert_eq "$(cat "$WORK/s2d.out" "$WORK/s2d.err")" "" "S2d's files left holding the answer"
+  assert_eq "$(grep -rl -- "$sec" "$WORK" 2>/dev/null)" "" "a file in the work folder holding the answer"
+  assert_eq "$(find "$WORK" -maxdepth 1 \( -name 's2d.*' -o -name 'out.*' \))" "" "an answer file standing by name"
+  assert_not_contains "$S2D_ERRORS" "$sec" "the errors' text kept"
+  assert_not_contains "$HA_BODY" "$sec" "the body kept"
+  # Its error output's file name not removed: the approval is not sent.
+  s2d_fixtures
+  rm() { [[ "$*" != *"/s2d."* ]] || return 1; command rm "$@"; }
+  out="$(t_S2d 2>&1)" && _t_fail "S2d went on with its file's name left"
+  unset -f rm
+  assert_contains "$out" "the approval is not sent"
+  assert_eq "$(approvals_sent)" 0 "approvals sent with its file's name left"
+  end_stand_in_run
+}
+
+# Round 149 (owner, 2026-12-24; review round 134): into's answer file is opened and its name removed before its job
+# starts, so no answer stands in the work folder by name, not even when the run is killed mid-request; the answer is
+# read back whole. A name that can't be removed: the request is not sent.
+test_into_s_answer_file_never_stands_by_name() {
+  load
+  local sec out p n=0 pid
+  sec="$(unknown_cred)" SEC="$sec"
+  WORK="$T_TMP/work"
+  mkdir -p "$WORK"
+  STOPS_HELD="" DEFERRING=""
+  peek() { printf 'answer %s\nlast line, no newline' "$SEC"; ls -A "$WORK" >"$T_TMP/peek"; }
+  peek2() { printf 'out %s\n' "$SEC"; printf 'err %s\n' "$SEC" >&2; ls -A "$WORK" >"$T_TMP/peek"; }
+  into out peek || _t_fail "into failed"
+  assert_eq "$out" "answer $sec
+last line, no newline" "the answer read back"
+  assert_eq "$(cat "$T_TMP/peek")" "" "a file standing by name while the job ran"
+  into -b out peek || _t_fail "into -b failed"
+  assert_eq "$out" "answer $sec
+last line, no newline" "the answer read back (-b)"
+  assert_eq "$(cat "$T_TMP/peek")" "" "a file standing by name while the job ran (-b)"
+  into -2 out peek2 || _t_fail "into -2 failed"
+  assert_contains "$out" "out $sec"
+  assert_contains "$out" "err $sec"
+  assert_eq "$(cat "$T_TMP/peek")" "" "a file standing by name while the job ran (-2)"
+  # The run killed while its request is out, the request still running.
+  # shellcheck disable=SC2016 # the inner script is single-quoted on purpose: sh expands it
+  (into out sh -c 'printf "%s" "$1"; echo $$ >"$2"; exec sleep 30' _ "$SEC" "$T_TMP/jobpid") &
+  p=$!
+  while [[ ! -s "$T_TMP/jobpid" && $n -lt 100 ]]; do sleep 0.1; n=$((n + 1)); done
+  kill -9 "$p"
+  wait "$p" 2>/dev/null
+  assert_eq "$(grep -rl -- "$sec" "$WORK" 2>/dev/null)" "" "the answer left by name after the run was killed"
+  pid="$(cat "$T_TMP/jobpid")"
+  [[ -z "$pid" ]] || kill -9 "$pid" 2>/dev/null
+  n=0
+  while [[ -n "$pid" ]] && kill -0 "$pid" 2>/dev/null && [[ $n -lt 100 ]]; do sleep 0.1; n=$((n + 1)); done
+  # A name that can't be removed.
+  rm() { return 1; }
+  ran() { echo yes >"$T_TMP/ran"; }
+  out="$(into out ran 2>&1)" && _t_fail "into went on with its file's name left"
+  assert_contains "$out" "the request is not sent"
+  [[ ! -e "$T_TMP/ran" ]] || _t_fail "the request was sent with its file's name left"
+  unset -f rm
+  # An answer that can't be read still leaves its write unknown (no stand-in can lose a nameless file's answer).
+  WRITES_OUT="" WRITES_UNKNOWN="" IR_WRITE=1 IR_WHAT="a write"
+  write_out "a write"
+  into_settle 0 "" "$WRITE_N" 1 ""
+  assert_contains "$WRITES_UNKNOWN" "a write (its answer could not be read)"
+  assert_eq "$WRITES_OUT" "" "the write still out"
+  WRITES_UNKNOWN=""
   end_stand_in_run
 }
 
@@ -8085,10 +8151,11 @@ test_the_clean_up_holds_each_answer_in_memory() {
     assert_eq "$(ls -A "$T_TMP/tmpd")" "" "$held: a file left in TMPDIR"
   done
   WORK="$T_TMP/work" STOPS_HELD="" DEFERRING=""
+  # Round 149: the private file has no name (into removes it before the job starts); the job still writes to a file.
   # shellcheck disable=SC2016 # as above
-  into v /bin/sh -c 'ls -A "$1"' _ "$WORK"
-  assert_contains "$v" "out." "outside the clean-up: its private file"
-  assert_eq "$(ls -A "$WORK")" "" "outside the clean-up: its file removed"
+  into v /bin/sh -c 'ls -A "$1"; if [ -f /dev/fd/1 ]; then echo a-file; fi' _ "$WORK"
+  assert_eq "$v" "a-file" "outside the clean-up: its private file, without a name"
+  assert_eq "$(ls -A "$WORK")" "" "outside the clean-up: nothing left"
   end_stand_in_run
 }
 
@@ -8539,7 +8606,7 @@ test_a_write_is_pending_in_the_run_until_a_validated_answer_is_stored() {
     "answered, not as expected|checked|{\"full_name\":\"other\"}|0|1|answered, not as expected" \
     "a malformed answer|checked|not json|0|1|answered, not as expected" \
     "an empty answer|checked||0|1|an empty answer" \
-    "its answer lost before it was read|lost|{\"full_name\":\"REPO_NAME\"}|0|1|its answer could not be read" \
+    "its answer's file name removed before it was read (round 149: nameless, so still read)|lost|{\"full_name\":\"REPO_NAME\"}|0|0|" \
     "refused in GitHub's words|checked|gh: Resource not accessible by integration (HTTP 403)|1|1|failed: status 1" \
     "a transport error|plain|error connecting to api.github.com|1|1|failed: status 1"; do
     IFS='|' read -r name call answer rc rc_want unknown <<<"$case"

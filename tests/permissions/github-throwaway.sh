@@ -353,6 +353,8 @@ cleanup() {
   start=$(date +%s)
   # A request a stop found running is stopped first, with everything it started (round 75, C1).
   stop_requests
+  # The nameless answer file of a request a stop cut short (into, round 149): its last handle here closed.
+  exec 5<&- 6>&-
   if [[ -n "$STOP_WHY" ]]; then say "$STOP_WHY"; fi
   if [[ -n "$PROBE_ACTIVE" ]]; then
     # Every way out of a2-probe ends here: its tokens are settled and checked, what it made is read
@@ -885,7 +887,7 @@ capture() {
 # once the job, the reader with it, has ended: the answer is taken only with the reader's own status 0
 # (read_whole twice); the job's status, the command's, is checked apart from it.
 into() { # [-2] [-b] <var> <command…>
-  local _i_both="" _i_bytes="" _i_mark _i_var _i_f _i_pid _i_rc=0 _i_out="" _i_n="" _i_unread="" _i_expect="$WRITE_EXPECT" _i_secs _i_back
+  local _i_both="" _i_bytes="" _i_mark _i_var _i_f _i_f_open=1 _i_pid _i_rc=0 _i_out="" _i_n="" _i_unread="" _i_expect="$WRITE_EXPECT" _i_secs _i_back
   local ERR_KEPT="$ERR_KEPT" # round 147: -2 keeps gh's and git's error output, for the command it runs only
   WRITE_EXPECT=""
   while :; do
@@ -912,36 +914,48 @@ into() { # [-2] [-b] <var> <command…>
       if read_whole "$_i_out" "$_i_mark"; then _i_out="$RW_OUT"; else _i_out="" _i_unread=1; fi
       RW_OUT=""
     elif [[ -n "$_i_both" ]]; then
-      _i_out="$(exec 3>&- 7>&- 8<&- 9>&- 2>&1; in_job "$@")" || _i_rc=$?
+      _i_out="$(exec 3>&- 5<&- 6>&- 7>&- 8<&- 9>&- 2>&1; in_job "$@")" || _i_rc=$?
     else
-      _i_out="$(exec 3>&- 7>&- 8<&- 9>&-; in_job "$@")" || _i_rc=$?
+      _i_out="$(exec 3>&- 5<&- 6>&- 7>&- 8<&- 9>&-; in_job "$@")" || _i_rc=$?
     fi
   else
-    _i_f="$(umask 077 && mktemp "${WORK:-${TMPDIR:-/tmp}}/out.XXXXXX" 2>/dev/null)" || die "can't make a file for a request's output"
+    # Round 149 (owner): the file has no name before the job starts: opened for writing (6) and reading (5), its name
+    # removed at once, so no answer stands in the work folder by name whatever ends the run (the system frees it
+    # once nothing holds it open; that is no erasure). A name not removed: the request is not sent.
+    _i_f="$(umask 077 && mktemp "${WORK:-${TMPDIR:-/tmp}}/out.XXXXXX" 2>/dev/null)" || { into_unsent "$_i_n"; die "can't make a file for a request's output"; }
+    # shellcheck disable=SC2094 # one file opened for writing and for reading, on purpose
+    { exec 6>"$_i_f" 5<"$_i_f"; } 2>/dev/null || _i_f_open=""
+    rm -f "$_i_f" 2>/dev/null
+    if [[ -z "$_i_f_open" || -e "$_i_f" ]]; then
+      exec 5<&- 6>&-
+      into_unsent "$_i_n"
+      die "a request's output file could not be opened and its name removed: the request is not sent"
+    fi
     if [[ -n "$_i_bytes" ]]; then
       _i_secs="$(call_secs "${IR_SECS:-$CALL_SECS}")"
-      into_piped "$_i_both" "$_i_secs" "$_i_mark" "$@" >"$_i_f" &
+      into_piped "$_i_both" "$_i_secs" "$_i_mark" "$@" >&6 5<&- 6>&- &
     elif [[ -n "$_i_both" ]]; then
-      in_job "$@" >"$_i_f" 2>&1 3>&- 7>&- 8<&- 9>&- &
+      in_job "$@" >&6 2>&1 3>&- 5<&- 6>&- 7>&- 8<&- 9>&- &
     else
-      in_job "$@" >"$_i_f" 3>&- 7>&- 8<&- 9>&- &
+      in_job "$@" >&6 3>&- 5<&- 6>&- 7>&- 8<&- 9>&- &
     fi
     _i_pid=$!
+    exec 6>&-
     REQ_JOBS="$REQ_JOBS $_i_pid"
     job_wait "$_i_pid" || _i_rc=$?
     jobs_drop "$_i_pid"
     if [[ -n "$_i_bytes" ]]; then
       _i_secs="$(call_secs "$READ_SECS")"
       _i_back=":end-$$-$RANDOM$RANDOM$RANDOM"
-      if [[ -f "$_i_f" ]] && _i_out="$(checked_read file "$_i_secs" $((READ_MAX + 64)) "$_i_back" <"$_i_f"; printf '%s' "$?")" \
+      if _i_out="$(checked_read file "$_i_secs" $((READ_MAX + 64)) "$_i_back" <&5; printf '%s' "$?")" \
         && read_whole "$_i_out" "$_i_back" && read_whole "$RW_OUT" "$_i_mark"; then
         _i_out="$RW_OUT"
       else
         _i_out="" _i_unread=1
       fi
       RW_OUT=""
-    elif [[ -f "$_i_f" ]] && _i_out="$(cat "$_i_f")"; then :; else _i_out="" _i_unread=1; fi
-    rm -f "$_i_f"
+    elif _i_out="$(cat <&5)"; then :; else _i_out="" _i_unread=1; fi
+    exec 5<&-
   fi
   printf -v "$_i_var" '%s' "$_i_out"
   into_settle "$_i_rc" "$_i_out" "$_i_n" "$_i_unread" "$_i_expect"
@@ -951,6 +965,9 @@ into() { # [-2] [-b] <var> <command…>
 
 in_job() { IN_JOB=1; "$@"; } # <command…> — into's job (a subshell): what it means is into's to note
 
+# A write into noted, then never sent (its file could not be made nameless; round 149): no longer out.
+into_unsent() { [[ -z "$1" ]] || write_done "$1"; } # <write number, or empty>
+
 # into -b's job, run only in a subshell of its own (a command substitution, or a job writing to into's
 # file; round 124): the command in a subshell of its own through the pipe reader, then the reader's
 # status; it ends with the command's. Fds 3 and 8 are closed with exec, as into's own are. Its output is
@@ -958,7 +975,7 @@ in_job() { IN_JOB=1; "$@"; } # <command…> — into's job (a subshell): what it
 into_piped() { # <-2 or empty> <seconds> <mark> <command…>
   local both="$1" secs="$2" mark="$3" _ip_s
   shift 3
-  exec 3>&- 7>&- 8<&- 9>&-
+  exec 3>&- 5<&- 6>&- 7>&- 8<&- 9>&-
   ([[ -z "$both" ]] || exec 2>&1; in_job "$@") | checked_read pipe "$secs" "$READ_MAX" "$mark"
   _ip_s=("${PIPESTATUS[@]}")
   printf '%s' "${_ip_s[1]}"
@@ -5452,7 +5469,8 @@ S2D_REMAINING=""  # its x-ratelimit-remaining
 S2D_RESOURCE=""   # its x-ratelimit-resource, one of S2D_RESOURCES
 S2D_RETRY=""      # set when it carried a retry-after header (a rate-limit sign; the value isn't kept)
 S2D_ANSWER=""     # what the body is, in known words and values only (never its text)
-S2D_ERRORS=""     # the body's errors as text: compared, never said
+S2D_ERRORS=""     # whether the body's errors are GitHub's words of 2026-11-20: words | other (round 149: never the text)
+S2D_MARK=""       # the run's own random mark around gh's error output in s2d_post's output (round 149)
 S2D_GH_LINE=""    # whether gh's error line repeats GitHub's words: repeats | other | none
 S2D_LIMIT=""      # the rate-limit signs found, "; "-separated
 S2D_INCOMPLETE="" # why the answer isn't shown complete; empty when it is
@@ -5460,40 +5478,61 @@ S2D_MISSING=""    # which of the criteria for a refusal didn't hold, "; "-separa
 
 # The attempt. Identity encoding is asked for, so the body arrives as GitHub sent it and its length can
 # be checked against Content-Length (round 80, C1): Go's client, which gh uses, drops Content-Length
-# when it decompresses an answer itself. Its output and error output go to files, read whole, then
-# emptied (round 148): if the run is stopped between the request and the read, they keep the answer until
-# the next attempt empties them; emptying a file is not an erasure.
+# when it decompresses an answer itself. Round 149 (owner): no file stands by name. Its output goes to
+# into's (nameless) file as it comes; its error output to a file of this job's own, made nameless the
+# same way before the request is sent, then copied after the output between two of S2D_MARK, the run's
+# own random mark, which no answer can know. A name not removed: the request is not sent ("unsent").
 s2d_post() { # <run id> <Environment id>
-  local ERR_KEPT=1 # its error output read from its file (round 147)
+  local ERR_KEPT=1 f opened=1 rc=0 # its error output kept, for s2d_approve to judge (rounds 147, 149)
+  f="$(umask 077 && mktemp "$WORK/s2d.XXXXXX" 2>/dev/null)" || { printf '%sunsent' "$S2D_MARK"; return 1; }
+  # shellcheck disable=SC2094 # as into's
+  { exec 6>"$f" 5<"$f"; } 2>/dev/null || opened=""
+  rm -f "$f" 2>/dev/null
+  if [[ -z "$opened" || -e "$f" ]]; then
+    exec 5<&- 6>&-
+    printf '%sunsent' "$S2D_MARK"
+    return 1
+  fi
   owner_gh api -i -X POST "repos/$REPO/actions/runs/$1/pending_deployments" -H "Accept-Encoding: identity" \
-    -F "environment_ids[]=$2" -f state=approved -f comment="FRG-26 S2d approval attempt" >"$WORK/s2d.out" 2>"$WORK/s2d.err"
+    -F "environment_ids[]=$2" -f state=approved -f comment="FRG-26 S2d approval attempt" 2>&6 || rc=$?
+  exec 6>&-
+  printf '%s' "$S2D_MARK"
+  cat <&5
+  exec 5<&-
+  printf '%s' "$S2D_MARK"
+  return "$rc"
 }
 
 # The owner's approval of the run's deployment. Kept: GitHub's status, gh's exit status, the request id,
 # x-ratelimit-remaining and x-ratelimit-resource (each of its known form), the body's kind and known
 # words, whether gh's error line repeats GitHub's words, and whether the answer is shown complete.
-# Never kept past the read: the body's text, gh's error text, any other header (their files emptied once
-# read, round 148).
+# Never kept past the judging: the body's text, gh's error text (in this function's own variables, the
+# body's reference in HA_BODY cleared at its end; round 149: no erasure is claimed), any other header.
 s2d_approve() { # <run id> <Environment id>
-  # shellcheck disable=SC2034 # ignored: into's output, empty (the request writes its own files)
-  local LC_ALL=C raw body="" length="" err ignored=""
+  local LC_ALL=C out raw body="" length="" err=""
   S2D_RC=0 S2D_HTTP=unknown S2D_REQUEST_ID="" S2D_REMAINING="" S2D_RESOURCE="" S2D_RETRY="" S2D_ERRORS="" S2D_INCOMPLETE=""
-  : >"$WORK/s2d.out"
-  : >"$WORK/s2d.err"
+  S2D_MARK=":s2d-$$-$RANDOM$RANDOM$RANDOM"
   # The approval is a write: noted here, in the run's memory, and cleared only once its whole answer
   # is read and shown complete below (round 109); else its outcome is unknown.
   write_out "owner gh api POST repos/$REPO/actions/runs/$1/pending_deployments"
   local wn=$WRITE_N
-  into ignored s2d_post "$1" "$2" || S2D_RC=$?
-  raw="$(cat "$WORK/s2d.out"; printf x)"
-  raw="${raw%x}"
-  err="$(cat "$WORK/s2d.err")"
-  : >"$WORK/s2d.out" # emptied once read (round 148): not kept in the work folder
-  : >"$WORK/s2d.err"
+  into out s2d_post "$1" "$2" || S2D_RC=$?
+  if [[ "$out" == "${S2D_MARK}unsent" ]]; then
+    write_done "$wn"
+    die "S2d's error output file could not be opened and its name removed: the approval is not sent"
+  fi
+  # The output, then gh's error output between the two marks; without its last mark, cut short.
+  raw="${out%%"$S2D_MARK"*}"
+  if [[ "$out" == *"$S2D_MARK"*"$S2D_MARK" ]]; then
+    err="${out#*"$S2D_MARK"}"
+    err="${err%"$S2D_MARK"}"
+  fi
   # Read as every app attempt's answer is (round 112: one reader, http_answer).
   http_answer "$raw" "$S2D_RC"
   S2D_HTTP="$HA_STATUS" S2D_REQUEST_ID="$HA_REQUEST_ID" S2D_REMAINING="$HA_REMAINING" S2D_RESOURCE="$HA_RESOURCE"
   S2D_RETRY="$HA_RETRY" S2D_INCOMPLETE="$HA_INCOMPLETE" body="$HA_BODY" length="$HA_LENGTH"
+  if [[ -z "$S2D_INCOMPLETE" && "$out" != *"$S2D_MARK"*"$S2D_MARK" ]]; then S2D_INCOMPLETE="the output was not read to its end"; fi
+  out=""
   if jq -e . >/dev/null 2>&1 <<<"$body"; then
     S2D_ANSWER="$(jq -r --arg words "$S2D_WORDS" '
       def msg: . as $m | if $m == null then "none" elif ($m | type) != "string" then "[other]"
@@ -5506,7 +5545,8 @@ s2d_approve() { # <run id> <Environment id>
         | "error, message \($mc), errors \(if .errors == null then "none" elif .errors == $words then "GitHub'"'"'s words of 2026-11-20" else "other text (not kept)" end)"
       elif type == "array" then "a list of \(length), ids \([.[] | (try .id catch null) | if type == "number" and . == floor and . >= 0 and . < 1e15 then tostring else "[other]" end] | join(",") | if . == "" then "none" else . end)"
       else "JSON of another kind (not kept)" end' <<<"$body" 2>/dev/null)" || S2D_ANSWER="[other]"
-    S2D_ERRORS="$(jq -r 'if type == "object" then (.errors | if type == "string" then . elif type == "array" then map(if type == "string" then . else (.message // tostring) end) | join("; ") else "" end) else "" end' <<<"$body" 2>/dev/null)" || S2D_ERRORS=""
+    # Round 149 (owner): only whether the errors are GitHub's words, never their text.
+    S2D_ERRORS="$(jq -r --arg words "$S2D_WORDS" 'if type == "object" then (.errors | if type == "string" then . elif type == "array" then map(if type == "string" then . else (.message // tostring) end) | join("; ") else "" end) else "" end | if . == $words then "words" else "other" end' <<<"$body" 2>/dev/null)" || S2D_ERRORS=other
   elif [[ -z "$body" ]]; then
     S2D_ANSWER="empty"
   else
@@ -5527,6 +5567,7 @@ s2d_approve() { # <run id> <Environment id>
   if printf '%s %s' "$body" "$err" | grep -Eiq 'rate limit|abuse detection|secondary rate'; then S2D_LIMIT="$S2D_LIMIT rate-limit words;"; fi
   S2D_LIMIT="${S2D_LIMIT# }"
   s2_say "S2D approval: HTTP $S2D_HTTP (exit $S2D_RC); request id ${S2D_REQUEST_ID:-none}; x-ratelimit-remaining ${S2D_REMAINING:-none}; x-ratelimit-resource ${S2D_RESOURCE:-none}; answer: $S2D_ANSWER; completion: ${S2D_INCOMPLETE:-Content-Length $length matches the body}; gh's error line: $S2D_GH_LINE${S2D_RETRY:+; a retry-after header (not kept)}"
+  HA_BODY=""
 }
 
 s2d_miss() { S2D_MISSING="${S2D_MISSING:+$S2D_MISSING; }$1"; }
@@ -5544,7 +5585,7 @@ s2d_criteria() { # sets S2D_MISSING
   [[ "$S2D_GH_LINE" == repeats ]] || s2d_miss "gh's error line doesn't repeat GitHub's words ($S2D_GH_LINE)"
   [[ "$S2D_HTTP" == 422 ]] || s2d_miss "HTTP $S2D_HTTP, not 422"
   [[ -n "$S2D_REQUEST_ID" && "$S2D_REQUEST_ID" != "[other]" ]] || s2d_miss "no x-github-request-id of its form"
-  [[ "$S2D_ERRORS" == "$S2D_WORDS" ]] || s2d_miss "the errors are not GitHub's words of 2026-11-20 (their text is not kept)"
+  [[ "$S2D_ERRORS" == words ]] || s2d_miss "the errors are not GitHub's words of 2026-11-20 (their text is not kept)"
   [[ -z "$S2D_LIMIT" ]] || s2d_miss "rate-limit signs: $S2D_LIMIT"
   [[ "$S2D_REMAINING" =~ ^[0-9]+$ && "$S2D_REMAINING" -gt 0 ]] || s2d_miss "x-ratelimit-remaining '${S2D_REMAINING}', not above 0"
   [[ -n "$S2D_RESOURCE" && "$S2D_RESOURCE" != "[other]" ]] || s2d_miss "x-ratelimit-resource '${S2D_RESOURCE}', not one of GitHub's listed resources"

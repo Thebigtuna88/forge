@@ -4,7 +4,9 @@
 - **Decided by:** owner (Thebigtuna88), during round 147 (review round 132's C1 = SEC-1, open since review round 128)
 - **Status:** accepted, for `tests/permissions/github-throwaway.sh`.
 - **Owner's choices:** "Fix: never print their words (Recommended)", then "One rule everywhere (Recommended)"; round
-  148 (review round 133): "Empty them after reading (Recommended)", "Only the script's 10 names (Recommended)".
+  148 (review round 133): "Empty them after reading (Recommended)", "Only the script's 10 names (Recommended)";
+  round 149 (review round 134): "Check and clean on stop", "Keep only the result", "Empty via the open file", then
+  "Nameless files" (each "(Recommended)"; the last replaces the first and third, see rule 4).
 
 ## Why
 
@@ -28,8 +30,13 @@ know could therefore reach the chat (rule 10).
    issue URLs, or one of the run's own expected values. A value that only differed from what was expected (an
    Environment, a ruleset, a first branch's name, an app's slug, a PR number) is not shown at all.
 3. gh's and git's error output is dropped unless the caller keeps it to judge the answer (`into -2`, so `capture`;
-   `s2d_post`'s file); what is kept is never printed (rule 1). S2d's two files are emptied once read (round 148): a
-   run stopped between the request and the read leaves them until the next attempt, and emptying is not an erasure.
+   `s2d_post`); what is kept is never printed (rule 1), and S2d keeps only whether GitHub's `errors` are its known
+   words, never their text (round 149).
+4. No answer stands in the work folder by name (round 149; round 148's "emptied once read, left until the next
+   attempt" was wrong: each run has its own folder). `into`'s file and `s2d_post`'s error-output file are opened,
+   then their names removed, before the request is sent; the request writes, and the run reads, through the open
+   handles. Whatever ends the run, even a forced kill, the system frees them once nothing holds them open. A name
+   that can't be removed: the request is not sent, with a fixed message. The clean-up deletes nothing (round 107).
 
 No verdict changes: verdicts read the answers themselves (`LAST_OUT`, the parsed headers, the kept error output),
 never what is printed. The messages say less.
@@ -38,6 +45,9 @@ never what is printed. The messages say less.
 
 A shape is not a proof: a credential that happens to have a value's shape (for example a string of letters and
 digits, under 40 characters, in a field that holds a login) would still be printed. The owner chose these shapes.
+
+While the run (or a request's job) lives, an answer sits on disk in a nameless file; freeing it is not an erasure.
+This narrows, and does not close, round 127f's token-on-disk live-use blocker.
 
 ## Scope
 
