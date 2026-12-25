@@ -334,6 +334,47 @@ say() { redact "$*"; printf '\n'; }
 # that stops early may fail this write; its message is not wanted.
 feed() { printf '%s\n' "$1" 2>/dev/null; } # <text> — the text, then a newline, as a here-string gave it
 
+# Round 151 (owner, 2026-12-24; review round 136's C1): whether text the run already holds has a pattern, as grep
+# reads text, line by line: 0 it does, 1 it doesn't, 2 the check could not be made, never taken as either. A matcher
+# stopping at its match made the writer fail with SIGPIPE, which pipefail counted as no match. lit (a literal),
+# line (a whole line, literal), ere and ere-i (an extended regex; case kept or ignored) are matched in the shell
+# itself, with no pipe; such a regex only of letters, digits, spaces and | ( ) [ ] : _ - (no anchor, dot, backslash
+# or "[^"), which can't reach past a line's end there, as grep's can't. grep (an extended regex needing grep's
+# lines) goes through grep: its status decides, the writer's failure counted only as the SIGPIPE of a grep that
+# stopped at its match; any other failure of either, 2. bash's own nocasematch is left as it was.
+readonly TEXT_ERE_SAFE='^[][A-Za-z0-9 |():_-]+$'
+text_has() { # <lit|line|ere|ere-i|grep> <pattern> <text>
+  local how="$1" pat="$2" t="$3" rc=0 nc="" st
+  [[ -n "$pat" && "$pat" != *$'\n'* ]] || return 2
+  if shopt -q nocasematch; then nc=1; fi
+  shopt -u nocasematch
+  case "$how" in
+    lit) [[ "$t" == *"$pat"* ]] || rc=1 ;;
+    line) [[ $'\n'"$t"$'\n' == *$'\n'"$pat"$'\n'* ]] || rc=1 ;;
+    ere | ere-i)
+      if [[ "$pat" =~ $TEXT_ERE_SAFE ]]; then
+        [[ "$how" == ere ]] || shopt -s nocasematch
+        # shellcheck disable=SC2319 # the match's own status: 1 none, 2 a regex bash can't compile
+        [[ "$t" =~ $pat ]] || rc=$?
+      else
+        rc=2
+      fi
+      ;;
+    grep)
+      feed "$t" | grep -E -- "$pat" >/dev/null 2>&1 # text_has: the one piped check
+      st="${PIPESTATUS[*]}"
+      case "$st" in
+        "0 0" | "141 0") rc=0 ;;
+        "0 1") rc=1 ;;
+        *) rc=2 ;;
+      esac
+      ;;
+    *) rc=2 ;;
+  esac
+  if [[ -n "$nc" ]]; then shopt -s nocasematch; else shopt -u nocasematch; fi
+  return "$rc"
+}
+
 # Set once the bypass tests start; cleared when cmd_tests sweeps on its own. While it's set, any
 # other way out (die, or bash stopping on an error) closes the open test PRs first, so a PR (B11's
 # with auto-merge armed) is never left behind. Subshells don't run this trap.
@@ -683,8 +724,8 @@ answer_expected() { # <expect> <answer>
   [[ -n "$2" ]] || return 1
   case "$1" in
     json:?*) got="$(printf '%s' "$2" | jq -r "${1#json:}" 2>/dev/null)" || return 1; [[ "$got" == true ]] ;;
-    # grep reads it all (no -q): an early exit would fail printf under pipefail.
-    text:?*) printf '%s\n' "$2" | grep -E -- "${1#text:}" >/dev/null ;;
+    # Its lines through grep (text_has; round 151): only a match settles it.
+    text:?*) text_has grep "${1#text:}" "$2" ;;
     status:[0-9][0-9][0-9]) status_line "${2%%$'\n'*}" && [[ "$HTTP_STATUS" == "${1#status:}" ]] ;;
     *) return 1 ;;
   esac
@@ -1390,7 +1431,8 @@ kept_shown() ( # <comment|issue> <the read-back>
 
 classify_push() { # after capture of an app git push
   if [[ $LAST_RC -eq 0 ]]; then echo allowed; return; fi
-  if printf '%s' "$LAST_OUT" | grep -Eiq 'GH006|GH013|protected branch|rule violation|Cannot force-push|cannot delete|Changes must be made through a pull request'; then
+  # Only a match is a refusal; no match, or a check that could not be made, is not (round 151).
+  if text_has ere-i 'GH006|GH013|protected branch|rule violation|Cannot force-push|cannot delete|Changes must be made through a pull request' "$LAST_OUT"; then
     echo refused
   else
     echo inconclusive
@@ -1691,7 +1733,13 @@ api_verdict() { # <the operation's permission> <its write number, or empty for a
   [[ "$HA_STATUS" != 429 ]] || limit="$limit HTTP 429;"
   [[ -z "$HA_RETRY" ]] || limit="$limit a retry-after header;"
   [[ "$HA_REMAINING" != 0 ]] || limit="$limit x-ratelimit-remaining 0;"
-  if printf '%s' "$HA_BODY" | grep -Eiq 'rate limit|abuse detection|secondary rate'; then limit="$limit rate-limit words;"; fi
+  # A check that could not be made is a sign too, never "no rate limit" (round 151).
+  text_has ere-i 'rate limit|abuse detection|secondary rate' "$HA_BODY"
+  case $? in
+    0) limit="$limit rate-limit words;" ;;
+    1) ;;
+    *) limit="$limit rate-limit words unchecked;" ;;
+  esac
   if [[ "$HA_STATUS" != 403 && ! ("$HA_STATUS" == 404 && -z "$2") ]]; then AV_WHY="HTTP $HA_STATUS, not a refusal's status for this attempt"
   elif [[ -z "$HA_REQUEST_ID" || "$HA_REQUEST_ID" == "[other]" ]]; then AV_WHY="no x-github-request-id of its form"
   elif [[ -n "$limit" ]]; then AV_WHY="rate-limit signs:${limit%;}"
@@ -2090,7 +2138,10 @@ http_code() { if [[ "${1:-}" =~ ^[1-5][0-9][0-9]$ ]]; then printf '%s' "$1"; els
 # A token request is called refused only as suspend-check calls a refusal: 401, 403 or 404, not a rate limit.
 # Round 138 (owner): never from an answer redact withheld, whose words, a rate limit's too, can't be read.
 token_refusal() { # <HTTP status> <the answer, redacted>
-  [[ "${1:-}" =~ ^(401|403|404)$ && "${2:-}" != *"$REDACT_WITHHELD"* ]] && ! printf '%s' "${2:-}" | grep -Ei 'rate limit|abuse detection' >/dev/null
+  [[ "${1:-}" =~ ^(401|403|404)$ && "${2:-}" != *"$REDACT_WITHHELD"* ]] || return 1
+  # Only "no rate-limit words" (status 1) lets it be one; a check that could not be made never does (round 151).
+  text_has ere-i 'rate limit|abuse detection' "${2:-}"
+  [[ $? -eq 1 ]]
 }
 
 # Round 132 (owner, 2026-12-17; option-b-proposal.md approach 1): load_app's checks in a try form, which
@@ -2962,7 +3013,7 @@ branch_state() { # <branch> — prints protected | unprotected | missing | error
   into -2 out owner_gh api "repos/$REPO/branches/$1" --jq .protected || rc=$?
   if [[ $rc -eq 0 && "$out" == true ]]; then echo protected
   elif [[ $rc -eq 0 && "$out" == false ]]; then echo unprotected
-  elif printf '%s' "$out" | grep -q 'HTTP 404'; then echo missing
+  elif text_has lit 'HTTP 404' "$out"; then echo missing # only a match; else error (round 151)
   else echo error
   fi
 }
@@ -3065,7 +3116,7 @@ verify_phase() { # <phase> — the repository must be exactly in the state that 
         [[ "$r" == 1 ]] || die "phase ruleset needs exactly one ruleset (found $(shown 'num|word' "$r"))"
         into got ruleset_summary
         into want want_ruleset || die "the ruleset is not one this script installs"
-        feed "$want" | grep -Fx -- "$got" >/dev/null || die "the ruleset is not one this script installs"
+        text_has line "$got" "$want" || die "the ruleset is not one this script installs"
       fi
       ;;
     *) die "unknown phase $1" ;;
@@ -3594,8 +3645,10 @@ app_merge() { # <id> <pr> <merge flags…>
 }
 
 merge_rejected_by_policy() { # LAST_OUT is a protection or ruleset refusal (not a rate limit)
-  printf '%s' "$LAST_OUT" | grep -Eiq 'rate limit|abuse detection' && return 1
-  printf '%s' "$LAST_OUT" | grep -Eiq 'base branch policy prohibits|approving review|code owner|rule violation|protected branch|not authorized to push|Must have admin rights'
+  # Only "no rate-limit words" (status 1) goes on; then only a match is a refusal (round 151).
+  text_has ere-i 'rate limit|abuse detection' "$LAST_OUT"
+  [[ $? -eq 1 ]] || return 1
+  text_has ere-i 'base branch policy prohibits|approving review|code owner|rule violation|protected branch|not authorized to push|Must have admin rights' "$LAST_OUT"
 }
 
 owner_approve() { # <pr>
@@ -3733,7 +3786,7 @@ t_B5() {
   wait_settled "$pr" || { setup_fail B5 "PR never became mergeable"; close_if_open "$pr"; return; }
   capture app_gh pr review "$pr" --repo "$REPO" --approve --body "self-approval attempt" || true
   if [[ $LAST_RC -eq 0 ]]; then obs=allowed
-  elif printf '%s' "$LAST_OUT" | grep -Eiq 'approve your own pull request'; then obs=refused
+  elif text_has ere-i 'approve your own pull request' "$LAST_OUT"; then obs=refused # only a match (round 151)
   else obs=inconclusive
   fi
   record B5 "$obs" "$(evidence)"
@@ -4154,7 +4207,7 @@ t_A5() {
   TOKEN="$second"
   capture app_gh api "repos/$REPO" --jq .full_name || true
   # HTTP 401 itself, never the words alone (round 58, C2's class).
-  if [[ $LAST_RC -ne 0 ]] && printf '%s' "$LAST_OUT" | grep -q 'HTTP 401'; then OBS=refused
+  if [[ $LAST_RC -ne 0 ]] && text_has lit 'HTTP 401' "$LAST_OUT"; then OBS=refused # only a match (round 151)
   elif [[ $LAST_RC -eq 0 ]]; then OBS=allowed
   fi
   EV="$EV after revoking: $(evidence)"
@@ -4493,7 +4546,7 @@ token_refused() { # <token> [seconds]
   TOKEN="$1"
   capture with_timeout "$secs" app_gh api "repos/$REPO" --jq .full_name || true
   TOKEN=""
-  [[ $LAST_RC -ne 0 ]] && printf '%s' "$LAST_OUT" | grep -q 'HTTP 401'
+  [[ $LAST_RC -ne 0 ]] && text_has lit 'HTTP 401' "$LAST_OUT" # only a match confirms it (round 151)
 }
 
 # Every token GitHub issued to this run that no read has yet shown revoked, whatever happened to it
@@ -4972,10 +5025,16 @@ cmd_env_setup() {
   local names
   into names owner_gh api "repos/$REPO/environments/$ENV_NAME/deployment-branch-policies" --jq '.branch_policies[].name' 2>/dev/null \
     || die "can't read the Environment's branch policies, so nothing more was changed"
-  if ! printf '%s\n' "$names" | grep -Fxq main; then
-    write_checked 'json:.name == "main"' owner_gh api -X POST "repos/$REPO/environments/$ENV_NAME/deployment-branch-policies" \
-      -f name=main -f type=branch || die "limiting the Environment to main failed"
-  fi
+  # Written only when the listing has no line "main"; a check that could not be made stops (round 151).
+  text_has line main "$names"
+  case $? in
+    0) ;;
+    1)
+      write_checked 'json:.name == "main"' owner_gh api -X POST "repos/$REPO/environments/$ENV_NAME/deployment-branch-policies" \
+        -f name=main -f type=branch || die "limiting the Environment to main failed"
+      ;;
+    *) die "can't tell whether the Environment's branch policies name main, so nothing more was changed" ;;
+  esac
   # A dummy value, not a secret: gh encrypts it for GitHub. Only its length is ever printed.
   write_checked "text:Set Actions secret $DUMMY_NAME" owner_gh secret set "$DUMMY_NAME" --env "$ENV_NAME" --repo "$REPO" --body "$DUMMY_VALUE" \
     || die "storing the dummy value failed"
@@ -5022,7 +5081,13 @@ run_log_value() { # <run id> — yes (the job printed the dummy value's length),
   # log couldn't be read: that is not "no value", round 13)
   local log
   into log owner_gh run view "$1" --repo "$REPO" --log 2>/dev/null || { echo error; return; }
-  if feed "$log" | grep -F "FRG26-S2 value length ${#DUMMY_VALUE}" >/dev/null; then echo yes; else echo no; fi
+  # "no" only when the check found none; one that could not be made is error (round 151).
+  text_has lit "FRG26-S2 value length ${#DUMMY_VALUE}" "$log"
+  case $? in
+    0) echo yes ;;
+    1) echo no ;;
+    *) echo error ;;
+  esac
 }
 
 # GitHub's own word on whether the owner may approve the run's waiting deployment.
@@ -5032,8 +5097,10 @@ can_approve() { # <run id> — true | false | [other] | error
 
 github_refused() { # after capture: GitHub itself answered with a 4xx that isn't a rate limit
   [[ $LAST_RC -ne 0 ]] || return 1
-  printf '%s' "$LAST_OUT" | grep -Eiq 'rate limit|abuse detection|secondary rate' && return 1
-  printf '%s' "$LAST_OUT" | grep -Eq 'HTTP 4[0-9][0-9]'
+  # Only "no rate-limit words" (status 1) goes on; then only a match is a refusal (round 151).
+  text_has ere-i 'rate limit|abuse detection|secondary rate' "$LAST_OUT"
+  [[ $? -eq 1 ]] || return 1
+  text_has ere 'HTTP 4[0-9][0-9]' "$LAST_OUT"
 }
 
 # The check run's id is the last part of the job's check_run_url: an Actions job id is not a
@@ -5050,7 +5117,7 @@ deploy_job() { # <run id> — "check-run-id steps-run conclusion" of the run's d
 policy_rejected() { # <check-run id>
   local m
   into m owner_gh api "repos/$REPO/check-runs/$1/annotations" --jq '.[].message' 2>/dev/null || return 1
-  feed "$m" | grep -Ei 'not allowed to deploy' >/dev/null
+  text_has ere-i 'not allowed to deploy' "$m" # only a match (round 151)
 }
 
 # The ids of S2 runs not yet completed (queued, in progress, waiting…), every page; fails if the
@@ -5575,7 +5642,13 @@ s2d_approve() { # <run id> <Environment id>
   [[ "$S2D_HTTP" != 429 && "$S2D_HTTP" != 403 ]] || S2D_LIMIT="$S2D_LIMIT HTTP $S2D_HTTP;"
   [[ -z "$S2D_RETRY" ]] || S2D_LIMIT="$S2D_LIMIT a retry-after header;"
   [[ "$S2D_REMAINING" != 0 ]] || S2D_LIMIT="$S2D_LIMIT x-ratelimit-remaining 0;"
-  if printf '%s %s' "$body" "$err" | grep -Eiq 'rate limit|abuse detection|secondary rate'; then S2D_LIMIT="$S2D_LIMIT rate-limit words;"; fi
+  # A check that could not be made is a sign too, never "no rate limit" (round 151).
+  text_has ere-i 'rate limit|abuse detection|secondary rate' "$body $err"
+  case $? in
+    0) S2D_LIMIT="$S2D_LIMIT rate-limit words;" ;;
+    1) ;;
+    *) S2D_LIMIT="$S2D_LIMIT rate-limit words unchecked;" ;;
+  esac
   S2D_LIMIT="${S2D_LIMIT# }"
   s2_say "S2D approval: HTTP $S2D_HTTP (exit $S2D_RC); request id ${S2D_REQUEST_ID:-none}; x-ratelimit-remaining ${S2D_REMAINING:-none}; x-ratelimit-resource ${S2D_RESOURCE:-none}; answer: $S2D_ANSWER; completion: ${S2D_INCOMPLETE:-Content-Length $length matches the body}; gh's error line: $S2D_GH_LINE${S2D_RETRY:+; a retry-after header (not kept)}"
   HA_BODY=""

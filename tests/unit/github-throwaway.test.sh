@@ -4117,6 +4117,177 @@ test_the_script_has_no_here_string_or_here_document() {
   assert_eq "$found" "" "a here-string or here-document in the script"
 }
 
+# Text with no line break, for the round 151 tests: a megabyte, or the bytes given (a pipe holds 64 KB).
+t_big() { head -c "${1:-1048576}" /dev/zero | tr '\0' x; } # [bytes]
+
+# A matcher on PATH that stops at its first match, as a grep may when its output is dropped (round 151).
+t_early_grep() {
+  mkdir -p "$T_TMP/egbin"
+  printf '%s\n' '#!/bin/bash' 'exec /usr/bin/grep -q "$@"' >"$T_TMP/egbin/grep"
+  chmod +x "$T_TMP/egbin/grep"
+  PATH="$T_TMP/egbin:$PATH"
+}
+
+# Round 151 (owner, 2026-12-24; review round 136's C1): one check for text the run already holds, as grep reads it,
+# line by line: 0 a match, 1 none, 2 the check could not be made. Matched in the shell itself where that keeps
+# grep's meaning; else through grep, whose status decides, the writer's failing counted only as the SIGPIPE of a
+# matcher that stopped at its match.
+test_text_has_tells_a_match_no_match_and_an_error() {
+  load
+  local big
+  big="$(t_big)"
+  # Each way, its case and its line boundaries as grep's.
+  text_has lit 'HTTP 401' "gh: Bad credentials (HTTP 401)"; assert_eq "$?" 0 "lit: a match"
+  text_has lit 'http 401' "gh: Bad credentials (HTTP 401)"; assert_eq "$?" 1 "lit: case kept"
+  text_has line main $'dev\nmain\n'; assert_eq "$?" 0 "line: a whole line"
+  text_has line main $'mainline\nx'; assert_eq "$?" 1 "line: part of a line is not a line"
+  text_has ere 'HTTP 4[0-9][0-9]' "gh: (HTTP 403)"; assert_eq "$?" 0 "ere: a match"
+  text_has ere 'HTTP 4[0-9][0-9]' "gh: (http 403)"; assert_eq "$?" 1 "ere: case kept"
+  text_has ere-i 'rate limit|abuse detection' "API RATE LIMIT exceeded"; assert_eq "$?" 0 "ere-i: case ignored"
+  text_has ere-i 'rate limit|abuse detection' "Validation Failed"; assert_eq "$?" 1 "ere-i: no match"
+  text_has grep '^https://github.com/a/b$' $'x\nhttps://github.com/a/b'; assert_eq "$?" 0 "grep: anchored on a line"
+  text_has grep 'one.two' $'one\ntwo'; assert_eq "$?" 1 "grep: never across a line's end"
+  # An early match, then a megabyte.
+  text_has lit 'HTTP 401' "HTTP 401"$'\n'"$big"; assert_eq "$?" 0 "lit: an early match in a large text"
+  text_has line main "main"$'\n'"$big"; assert_eq "$?" 0 "line: an early match in a large text"
+  text_has ere 'HTTP 4[0-9][0-9]' "HTTP 403"$'\n'"$big"; assert_eq "$?" 0 "ere: an early match in a large text"
+  text_has ere-i 'rate limit' "Rate limit"$'\n'"$big"; assert_eq "$?" 0 "ere-i: an early match in a large text"
+  text_has grep '^rate limit$' "rate limit"$'\n'"$big"; assert_eq "$?" 0 "grep: an early match in a large text"
+  # No match in a megabyte.
+  text_has ere-i 'rate limit' "$big"; assert_eq "$?" 1 "ere-i: no match in a large text"
+  text_has grep 'rate limit' "$big"; assert_eq "$?" 1 "grep: no match in a large text"
+  # The matcher failing: never a match nor "no match".
+  text_has ere 'rate (limit' x; assert_eq "$?" 2 "ere: a regex bash can't compile"
+  text_has ere '^x' x; assert_eq "$?" 2 "ere: an anchor, which would not keep grep's lines"
+  text_has ere 'a.b' 'a b'; assert_eq "$?" 2 "ere: a dot, which would not keep grep's lines"
+  text_has grep 'rate (limit' x; assert_eq "$?" 2 "grep: its own error"
+  text_has lit '' x; assert_eq "$?" 2 "an empty pattern"
+  text_has line $'a\nb' a; assert_eq "$?" 2 "a pattern of two lines"
+  text_has other x x; assert_eq "$?" 2 "an unknown way"
+  # bash's own case setting left as it was.
+  shopt -s nocasematch
+  text_has ere 'ABC' abc; assert_eq "$?" 1 "ere: case kept with nocasematch set"
+  shopt -q nocasematch || _t_fail "nocasematch not left set"
+  shopt -u nocasematch
+  text_has ere-i 'ABC' abc; assert_eq "$?" 0 "ere-i: a match"
+  ! shopt -q nocasematch || _t_fail "nocasematch left set"
+  # A matcher that stops at once: the writer's SIGPIPE, with its match, is a match; with no match, or any other
+  # failure of the writer, the check could not be made.
+  mkdir -p "$T_TMP/sbin"
+  # shellcheck disable=SC2016 # the stand-in's own script, single-quoted on purpose
+  printf '%s\n' '#!/bin/bash' 'exit "$STAND_RC"' >"$T_TMP/sbin/grep"
+  chmod +x "$T_TMP/sbin/grep"
+  (
+    PATH="$T_TMP/sbin:$PATH"
+    STAND_RC=0 text_has grep 'x' "$big"; assert_eq "$?" 0 "grep stopping at its match: the writer's SIGPIPE"
+    STAND_RC=1 text_has grep 'x' "$big"; assert_eq "$?" 2 "grep stopping early with no match"
+    STAND_RC=2 text_has grep 'x' "$big"; assert_eq "$?" 2 "grep's own error"
+  )
+  # The writer failing otherwise.
+  feed() { printf '%s\n' "$1"; return 3; }
+  text_has grep 'x' 'x'; assert_eq "$?" 2 "a writer's failure with a match"
+  text_has grep 'y' 'x'; assert_eq "$?" 2 "a writer's failure with no match"
+}
+
+# Round 151 (owner, 2026-12-24; review round 136's C1): an early match followed by a megabyte is never missed, so a
+# rate-limit sign is never lost and a refusal found is found (it was: the writer's SIGPIPE failed the check).
+test_an_early_match_in_a_large_answer_is_never_missed() {
+  load
+  local big out
+  big="$(t_big)"
+  # api_verdict: a 403 meeting every criterion, its rate-limit words first.
+  HA_INCOMPLETE="" HA_TRANSPORT=syscurl HA_STATUS=403 HA_RETRY="" HA_REMAINING=4000 HA_RESOURCE=core
+  HA_REQUEST_ID="C0DE:1A2B:3C4D5E:6F7A8B:9C0D1E2F" HA_PERMS="contents"
+  HA_BODY="API rate limit exceeded"$'\n'"$big"
+  api_verdict contents 1
+  assert_eq "$OBS" inconclusive "api_verdict with rate-limit words first"
+  assert_contains "$AV_WHY" "rate-limit words"
+  # github_refused and merge_rejected_by_policy: a rate limit first, the refusal's words last.
+  LAST_RC=1 LAST_OUT="rate limit exceeded"$'\n'"$big"$'\n'"gh: Forbidden (HTTP 403)"
+  ! github_refused || _t_fail "github_refused on a rate limit"
+  LAST_OUT="abuse detection"$'\n'"$big"$'\n'"protected branch"
+  ! merge_rejected_by_policy || _t_fail "merge_rejected_by_policy on a rate limit"
+  # classify_push: the refusal's words first.
+  LAST_RC=1 LAST_OUT="remote: error: GH006: Protected branch update failed"$'\n'"$big"
+  assert_eq "$(classify_push)" refused "classify_push with the refusal's words first"
+  # A matcher that stops at its first match, as a grep may when its output is dropped.
+  (
+    t_early_grep
+    ! token_refusal 403 "API rate limit exceeded"$'\n'"$big" || _t_fail "token_refusal on a rate limit"
+    answer_expected 'text:^[0-9a-f]{40}$' "$(printf 'a%.0s' $(seq 1 40))"$'\n'"$big" || _t_fail "answer_expected missed its line"
+  )
+  # S2d: rate-limit words on the first line of GitHub's body, then 256 KB (a megabyte takes minutes to read
+  # through S2d); every other criterion met.
+  s2d_stubs
+  s2d_post_answer 'HTTP/2.0 422 Unprocessable Entity' 1 \
+    "{\"message\":\"Validation Failed\",\"errors\":\"No pending deployment requests to approve or reject\",\"note\":\"secondary rate limit\","$'\n'"\"pad\":\"$(t_big 262144)\"}" "$S2D_GH_ERR"
+  out="$(t_S2d)"
+  assert_contains "$out" "RESULT S2d permissions FAIL attempt=inconclusive"
+  assert_contains "$out" "rate-limit signs: rate-limit words;"
+  assert_not_contains "$out" "S2d permissions PASS"
+  end_stand_in_run
+}
+
+# Round 151 (owner, 2026-12-24; review round 136's C1): a text check that could not be made (text_has 2) is never a
+# refusal, never "no rate limit found", never "no value", and never settles a write.
+test_a_text_check_that_cannot_be_made_is_never_a_verdict() {
+  load
+  local out
+  text_has() { return 2; }
+  HA_INCOMPLETE="" HA_TRANSPORT=syscurl HA_STATUS=403 HA_RETRY="" HA_REMAINING=4000 HA_RESOURCE=core
+  HA_REQUEST_ID="C0DE:1A2B:3C4D5E:6F7A8B:9C0D1E2F" HA_PERMS="contents" HA_BODY="Resource not accessible by integration"
+  api_verdict contents 1
+  assert_eq "$OBS" inconclusive "api_verdict"
+  assert_contains "$AV_WHY" "rate-limit words unchecked"
+  LAST_RC=1 LAST_OUT="gh: Forbidden (HTTP 403)"
+  ! github_refused || _t_fail "github_refused"
+  LAST_OUT="protected branch"
+  ! merge_rejected_by_policy || _t_fail "merge_rejected_by_policy"
+  ! token_refusal 403 "Resource not accessible by integration" || _t_fail "token_refusal"
+  LAST_RC=1 LAST_OUT="remote: error: GH006: Protected branch update failed"
+  assert_eq "$(classify_push)" inconclusive "classify_push"
+  ! answer_expected 'text:^a$' a || _t_fail "answer_expected settled a write"
+  WORK="$T_TMP/work"
+  mkdir -p "$WORK"
+  STOPS_HELD="" DEFERRING=""
+  owner_gh() { printf 'FRG26-S2 value length %s\n' "${#DUMMY_VALUE}"; }
+  assert_eq "$(run_log_value 7)" error "run_log_value"
+  owner_gh() { printf 'gh: Not Found (HTTP 404)\n'; return 1; }
+  assert_eq "$(branch_state dev)" error "branch_state"
+  owner_gh() { printf 'Deployments are not allowed to deploy to frg26-test\n'; }
+  ! policy_rejected 9 || _t_fail "policy_rejected"
+  s2d_stubs # it loads the script again: text_has is the script's until set below
+  text_has() { return 2; }
+  out="$(t_S2d)"
+  assert_contains "$out" "RESULT S2d permissions FAIL attempt=inconclusive"
+  assert_contains "$out" "rate-limit signs: rate-limit words unchecked;"
+  assert_not_contains "$out" "S2d permissions PASS"
+  end_stand_in_run
+}
+
+# Round 151 (owner, 2026-12-24; review round 136's C1), the readers audited and left as they were: expiry_of's awk
+# stops at its first match, failing the writer (SIGPIPE) when more follows, but it has printed the line first and
+# its status is not used: the value comes whole. (recovered_from's awk and probe_describe's sed | head likewise.)
+test_an_early_stopping_extraction_still_takes_its_line() {
+  load
+  local want
+  ISSUED_META="t1 {\"expires_at\":\"2026-12-24T10:00:00Z\"}"$'\n'"$(t_big)"
+  want="$(date -j -u -f '%Y-%m-%dT%H:%M:%SZ' 2026-12-24T10:00:00Z +%s)"
+  assert_eq "$(expiry_of t1)" "$want" "expiry_of with its line first, then a megabyte"
+}
+
+# Round 151 (owner, 2026-12-24; review round 136's C1): text is checked only by text_has: no other piped grep. Left
+# as they were: grep -Eo (it prints, reading everything), and the key's first line (head writes only that line, which
+# grep reads whole before its $ can match: nothing is left to write when it stops; reading the key otherwise would
+# change how the credential is handled).
+test_text_is_checked_only_by_text_has() {
+  local found
+  # shellcheck disable=SC2016 # the script's own text, matched as written
+  found="$(grep -n -E '\| *grep( |$)' "$GT" | grep -Ev '^[0-9]+:[[:space:]]*#' | grep -v 'grep -Eo' \
+    | grep -v '# text_has: the one piped check' | grep -v 'head -n 1 "\$APP_KEY" | grep -Eq')"
+  assert_eq "$found" "" "a piped grep outside text_has"
+}
+
 # Round 148 (owner; review round 133's C1): a permission name is shown only if it is one of the script's own; any
 # other is [other], in x-accepted-github-permissions and in the permissions GitHub lists. The verdicts unchanged.
 test_only_the_script_s_own_permission_names_are_shown() {
