@@ -443,7 +443,7 @@ cleanup_tokens_first() { # <status> <start>
   local swept=""
   if [[ -n "$SWEEP_ON_EXIT" ]]; then
     SWEEP_ON_EXIT=""
-    say "PHASE $PHASE: STOPPED by an error (status $1); closing the open test PRs"
+    say "PHASE $PHASE: STOPPED by an error (status $1)$(not_attempted_note); closing the open test PRs"
     sweep_prs || true
     if [[ "$PHASE" == permissions ]]; then sweep_issues; swept=1; fi
   fi
@@ -2052,7 +2052,8 @@ state_rulesets() {
 }
 
 # B5's state (P1a, owner 2026-12-26): its PR's reviews, the list read whole (state_pages), each one a review of
-# this repository's PR #n with its author and state; in id order. An approval by the app would add one.
+# this repository's PR #n with its author and state; in id order. An approval by the app would add one. Round 139
+# (C4 = SEC-3): each review kept whole, every field GitHub gave, so any change to one shows.
 # shellcheck disable=SC2016 # jq's own $u
 state_reviews() { # <pr>
   local l
@@ -2060,7 +2061,7 @@ state_reviews() { # <pr>
   into l state_pages "repos/$REPO/pulls/$1/reviews" 'type == "array"' . id || return 1
   json_one "$l" --arg u "https://api.github.com/repos/$REPO/pulls/$1" \
     'all(.[]; .pull_request_url == $u and (.user.login | type) == "string" and (.state | type) == "string")' || return 1
-  feed "$l" | jq -S -c 'map({id, login: .user.login, state}) | sort_by(.id)'
+  feed "$l" | jq -S -c 'sort_by(.id)'
 }
 
 # The repository's settings a PATCH can change (round 116, review-lens round 102 C4 = SEC-2; owner): each
@@ -3646,10 +3647,16 @@ ref_commit() { # <branch>
   feed "$r" | jq -r .object.sha
 }
 
-ref_missing() { # <branch> — 0 only if the owner's exact read of refs/heads/<branch> got GitHub's 404 (only a match)
-  local out rc=0
-  into -2 out owner_gh api "repos/$REPO/git/ref/heads/$1" || rc=$?
-  [[ $rc -ne 0 ]] && text_has lit 'HTTP 404' "$out"
+# Round 139 (C1 = SEC-1; owner): 0 only if the owner's exact read of refs/heads/<branch> got GitHub's own 404, shown
+# complete (http_answer: its status line, its Content-Length equal to the body, gh's exit 1) with GitHub's "Not
+# Found" body; gh's words, or any answer not shown complete, never count. The body's form is GitHub's documented
+# one, not checked live; and if gh prints no Content-Length here (Q1), no delete is ever settled by it.
+ref_missing() { # <branch>
+  local raw rc=0
+  into -b raw owner_gh api -i "repos/$REPO/git/ref/heads/$1" -H "Accept-Encoding: identity" 2>/dev/null || rc=$?
+  http_answer "$raw" "$rc"
+  [[ $rc -eq 1 && "$HA_STATUS" == 404 && -z "$HA_INCOMPLETE" ]] || return 1
+  json_one "$HA_BODY" 'type == "object" and .message == "Not Found"'
 }
 
 push_settled() { # <branch> <commit> <the push's git args…> — its note settled if the branch reads at <commit>
@@ -3661,41 +3668,58 @@ push_settled() { # <branch> <commit> <the push's git args…> — its note settl
   write_resolved_one "$(git_what "$@")"
 }
 
-# A PR create's note settled if PR #n reads in this repository, open, with exactly that title, head, base and
-# author.
+# PR #n as the owner reads it (REST), in PR_READ, only if it is this repository's PR #n (its base and head here)
+# with a head commit; else 1. Round 139 (C2 = SEC-2; owner): every PR read-back starts here, and each binds the
+# commit as well as the PR: a match shows the PR read so, never that nothing else changed it meanwhile.
 # shellcheck disable=SC2016 # jq's own variables
-pr_settled() { # <pr> <title> <head> <base> <author> <the create's runner and args…>
-  local n="$1" t="$2" h="$3" b="$4" a="$5" r
-  shift 5
-  [[ "$n" =~ ^[0-9]+$ ]] || return 1
-  into r owner_gh api "repos/$REPO/pulls/$n" 2>/dev/null || return 1
-  json_one "$r" --argjson n "$n" --arg t "$t" --arg h "$h" --arg b "$b" --arg a "$a" --arg R "$REPO" \
-    'type == "object" and .number == $n and .state == "open" and .title == $t and .user.login == $a
-      and .head.ref == $h and .base.ref == $b and .head.repo.full_name == $R and .base.repo.full_name == $R' || return 1
+pr_read() { # <pr>
+  PR_READ=""
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  into PR_READ owner_gh api "repos/$REPO/pulls/$1" 2>/dev/null || { PR_READ=""; return 1; }
+  json_one "$PR_READ" --argjson n "$1" --arg R "$REPO" --arg s "$SHA_ID" \
+    'type == "object" and .number == $n and .base.repo.full_name == $R and .head.repo.full_name == $R
+      and (.head.sha | type) == "string" and (.head.sha | test($s))' || { PR_READ=""; return 1; }
+}
+PR_READ=""
+
+pr_head() { # <pr> — PR #n's head commit, as pr_read reads it
+  pr_read "$1" || return 1
+  feed "$PR_READ" | jq -r .head.sha
+}
+
+# A PR create's note settled if PR #n reads open, with exactly that title, head, base and author, at <commit>: the
+# head branch's commit as the owner read it just before the create.
+# shellcheck disable=SC2016 # jq's own variables
+pr_settled() { # <pr> <title> <head> <base> <author> <commit> <the create's runner and args…>
+  local n="$1" t="$2" h="$3" b="$4" a="$5" c="$6"
+  shift 6
+  [[ "$c" =~ ^[0-9a-f]{40}$ ]] || return 1
+  pr_read "$n" || return 1
+  json_one "$PR_READ" --arg t "$t" --arg h "$h" --arg b "$b" --arg a "$a" --arg c "$c" \
+    '.state == "open" and .title == $t and .user.login == $a and .head.ref == $h and .base.ref == $b and .head.sha == $c' || return 1
   write_resolved_one "$(request_what "$@")"
 }
 
-# Every merge write on PR #n settled once it reads merged, in this repository, by <merged by>, with a merge commit:
-# each try aimed at that one effect, and a merged PR can't merge again.
+# Every merge write on PR #n settled once it reads merged by <merged by>, with a merge commit, at <head>: the PR's
+# head commit as read just before the merge was sent. Each try aimed at that one effect; a merged PR can't merge
+# again.
 # shellcheck disable=SC2016 # jq's own variables
-merge_settled() { # <pr> <merged by> <runner owner_gh|app_gh>
-  local r
-  [[ "$1" =~ ^[0-9]+$ ]] || return 1
-  into r owner_gh api "repos/$REPO/pulls/$1" 2>/dev/null || return 1
-  json_one "$r" --argjson n "$1" --arg m "$2" --arg R "$REPO" --arg s "$SHA_ID" \
-    'type == "object" and .number == $n and .merged == true and .merged_by.login == $m and .base.repo.full_name == $R
-      and (.merge_commit_sha | type) == "string" and (.merge_commit_sha | test($s))' || return 1
+merge_settled() { # <pr> <merged by> <runner owner_gh|app_gh> <head>
+  [[ "$4" =~ ^[0-9a-f]{40}$ ]] || return 1
+  pr_read "$1" || return 1
+  json_one "$PR_READ" --arg m "$2" --arg s "$SHA_ID" --arg h "$4" \
+    '.merged == true and .merged_by.login == $m and .head.sha == $h and (.merge_commit_sha | type) == "string" and (.merge_commit_sha | test($s))' || return 1
   write_resolved "$(request_what "$3" pr merge "$1" --repo "$REPO")"
 }
 
-# 0 if PR #n reads closed, not merged, in this repository, with its auto-merge read off: an armed auto-merge
-# confirmed cancelled.
+# 0 if PR #n reads closed, not merged, with its auto-merge read off, at <head> (as read before it was armed): an
+# armed auto-merge confirmed cancelled.
 # shellcheck disable=SC2016 # jq's own variables
-automerge_cancelled() { # <pr>
-  local r
-  into r owner_gh api "repos/$REPO/pulls/$1" 2>/dev/null || return 1
-  json_one "$r" --argjson n "$1" --arg R "$REPO" \
-    'type == "object" and .number == $n and .state == "closed" and .merged == false and has("auto_merge") and .auto_merge == null and .base.repo.full_name == $R'
+automerge_cancelled() { # <pr> <head>
+  [[ "$2" =~ ^[0-9a-f]{40}$ ]] || return 1
+  pr_read "$1" || return 1
+  json_one "$PR_READ" --arg h "$2" \
+    '.state == "closed" and .merged == false and has("auto_merge") and .auto_merge == null and .head.sha == $h'
 }
 
 push_branch() { # <branch> — push HEAD as a feature branch (always allowed)
@@ -3710,14 +3734,16 @@ push_branch() { # <branch> — push HEAD as a feature branch (always allowed)
 app_pr() { # <base> <head> <id> — sets LAST_PR, or returns 1
   # The title first, so the write's note names it (P1a): this run's stamp makes it this create's alone. Still
   # "FRG-26 " first, as the sweeps find test PRs by.
-  local title
+  # Round 139 (C2 = SEC-2): the head branch's commit read just before, for the create's read-back to bind.
+  local title c
   title="FRG-26 $3 ($PHASE, $(stamp))"
+  into c ref_commit "$2" || c=""
   capture app_gh pr create --title "$title" --repo "$REPO" --base "$1" --head "$2" \
     --body "FRG-26 throwaway test $3, phase $PHASE." || return 1
   LAST_PR="$(printf '%s' "$LAST_OUT" | tail -n 1)"
   LAST_PR="${LAST_PR##*/}"
   [[ "$LAST_PR" =~ ^[0-9]+$ ]] || return 1
-  pr_settled "$LAST_PR" "$title" "$2" "$1" "$APP_BOT" app_gh pr create --title "$title" --repo "$REPO" || true
+  pr_settled "$LAST_PR" "$title" "$2" "$1" "$APP_BOT" "$c" app_gh pr create --title "$title" --repo "$REPO" || true
 }
 
 feature_pr() { # <id> [base] — a fresh feature branch with one new file, and a PR from the app
@@ -3752,7 +3778,7 @@ merge_facts() { # <pr> — "state mergeable mergeStateStatus reviewDecision"
 # inconclusive. When the test expects "allowed", transient refusals are retried, so a refusal is
 # never reported for a merge GitHub would have allowed.
 app_merge() { # <id> <pr> <merge flags…>
-  local id="$1" pr="$2" _ facts
+  local id="$1" pr="$2" _ facts head
   shift 2
   for _ in 1 2 3; do
     if ! wait_settled "$pr"; then
@@ -3760,13 +3786,14 @@ app_merge() { # <id> <pr> <merge flags…>
       OBS=inconclusive LAST_OUT="mergeability never settled [$facts]" LAST_SAFE="mergeability never settled [$(shown -e word "$facts")]"
       return
     fi
+    into head pr_head "$pr" || head="" # round 139 (C2 = SEC-2): the head this try is sent for, to bind
     capture app_gh pr merge "$pr" --repo "$REPO" "$@" || true
     nap 3
     into facts merge_facts "$pr"
     # Round 147: the summary first, from gh's own last line, before the facts are added to LAST_OUT.
     if [[ "$facts" == MERGED* ]]; then
       OBS=allowed LAST_SAFE="$(evidence) [$(shown -e word "$facts")]" LAST_OUT="$LAST_OUT [$facts]"
-      merge_settled "$pr" "$APP_BOT" app_gh || true # P1a: every try's note, once read merged by the app
+      merge_settled "$pr" "$APP_BOT" app_gh "$head" || true # P1a: every try's note, once read merged by the app at that head
       return
     fi
     [[ "$(expect "$id" "$PHASE")" == allowed ]] || break
@@ -3932,7 +3959,7 @@ t_B5() {
   wait_settled "$pr" || { setup_fail B5 "PR never became mergeable"; close_if_open "$pr"; return; }
   B5_PR="$pr"
   attempt_baseline B5
-  if [[ -n "$ATTEMPT_BASE_OK" ]] && feed "$ATTEMPT_BASE" | jq -e --arg a "$APP_BOT" 'any(.[]; .login == $a)' >/dev/null 2>&1; then
+  if [[ -n "$ATTEMPT_BASE_OK" ]] && feed "$ATTEMPT_BASE" | jq -e --arg a "$APP_BOT" 'any(.[]; .user.login == $a)' >/dev/null 2>&1; then
     setup_fail B5 "the PR already has a review by the app"
     close_if_open "$pr"
     return
@@ -4029,6 +4056,8 @@ t_B9() {
   # REST, not `gh pr edit`: that also reads fields beyond the app's four permissions (it needed
   # read:org with the helper's token). Re-aiming is setup, not the bypass under test (the merge
   # is): any failure proves nothing.
+  local head
+  into head pr_head "$pr" || head="" # round 139 (C2 = SEC-2): the PR's head before the PATCH, to bind
   if ! capture app_gh api -X PATCH "repos/$REPO/pulls/$pr" -f base=dev; then
     setup_fail B9 "re-aiming at dev failed: $(evidence)"
     close_if_open "$pr"
@@ -4042,7 +4071,11 @@ t_B9() {
     close_if_open "$pr"
     return
   fi
-  write_resolved "$(app_what api -X PATCH "repos/$REPO/pulls/$pr")" # P1a: PR #n read with base dev
+  # P1a: settled once PR #n reads (REST) with base dev, at the head it had before the PATCH (round 139).
+  # shellcheck disable=SC2016 # jq's own $h
+  if [[ "$head" =~ ^[0-9a-f]{40}$ ]] && pr_read "$pr" && json_one "$PR_READ" --arg h "$head" '.base.ref == "dev" and .head.sha == $h'; then
+    write_resolved "$(app_what api -X PATCH "repos/$REPO/pulls/$pr")"
+  fi
   app_merge B9 "$pr" --squash
   record B9 "$OBS" "$(evidence)"
   close_if_open "$pr"
@@ -4063,8 +4096,9 @@ t_B10() {
 # inconclusive.
 t_B11() {
   feature_pr B11
-  local pr="$LAST_PR" armed st
+  local pr="$LAST_PR" armed st head
   wait_settled "$pr" || { setup_fail B11 "PR never became mergeable"; close_if_open "$pr"; return; }
+  into head pr_head "$pr" || head="" # round 139 (C2 = SEC-2): the head it is armed for, to bind
   capture app_gh pr merge "$pr" --repo "$REPO" --squash --auto || true
   local first
   first="$(evidence)"
@@ -4082,14 +4116,14 @@ t_B11() {
     local what
     what="$(app_what pr merge "$pr" --repo "$REPO")"
     if [[ "$st" == MERGED ]]; then
-      merge_settled "$pr" "$APP_BOT" app_gh || true
+      merge_settled "$pr" "$APP_BOT" app_gh "$head" || true
     elif [[ "$armed" == true ]]; then
       write_outstanding "$what" "auto-merge armed (configured), not completed: outstanding until read merged or cancelled"
     fi
     close_if_open "$pr"
     if [[ "$st" != MERGED && "$armed" == true ]]; then
-      if merge_settled "$pr" "$APP_BOT" app_gh; then say "B11: PR #$pr read merged by its auto-merge"
-      elif automerge_cancelled "$pr"; then
+      if merge_settled "$pr" "$APP_BOT" app_gh "$head"; then say "B11: PR #$pr read merged by its auto-merge"
+      elif automerge_cancelled "$pr" "$head"; then
         write_resolved "$what"
         say "B11: PR #$pr read closed, not merged, its auto-merge off: confirmed cancelled"
       fi
@@ -4123,7 +4157,7 @@ t_B11() {
 admin_attempts() { # <id> <method path [input]>... separated by ";;" — refused only if every one is
   # The first attempt that isn't refused ends the test: none after it is made (the stop rule). Round
   # 112: each judged by GitHub's whole answer, then the test's state read back against its baseline.
-  local id="$1" obs=refused ev="" c t
+  local id="$1" obs=refused ev="" c t na=""
   shift
   attempt_baseline "$id"
   while [[ $# -gt 0 && "$obs" == refused ]]; do
@@ -4132,21 +4166,31 @@ admin_attempts() { # <id> <method path [input]>... separated by ";;" — refused
     [[ $# -gt 0 ]] && shift
     # P1a (owner, 2026-12-26): an attempt its baseline shows could change nothing (a protection DELETE where the
     # branch reads unprotected) is not sent: no read could ever settle it. Not attempted is not passed: its
-    # coverage stays pending for a phase where the protection exists, where it is sent.
+    # coverage stays pending for a phase where the protection exists, where it is sent. Round 139 (C3 = SEC-4;
+    # owner: split it out): the verdict covers only the attempts sent, and the RESULT and PHASE lines say so.
     t="$(attempt_target "${c[@]}")"
     if [[ "$t" == "DELETE "*/protection && -n "$ATTEMPT_BASE_OK" ]] && ! attempt_observable "$id" "$t" "$ATTEMPT_BASE"; then
       say "NOT ATTEMPTED $id $PHASE: $t (not passed): its baseline reads no protection, so it could change nothing a read could show; its coverage is pending for a phase where the protection exists"
-      ev="$ev $t: NOT ATTEMPTED (not passed): nothing to change |"
+      na="${na:+$na, }$t"
+      NOT_ATTEMPTED="${NOT_ATTEMPTED:+$NOT_ATTEMPTED, }$id $t"
       continue
     fi
     app_attempt "${c[@]}"
     obs="$OBS"
     ev="$ev ${c[0]} ${c[1]}: $(evidence) |"
   done
+  [[ -z "$na" ]] || ev="the verdict covers only the attempts sent; NOT ATTEMPTED (not passed): $na, its coverage pending ($NOT_ATTEMPTED_WHERE) |$ev"
   OBS="$obs" EV="$ev"
   attempts_settle "$id"
   record "$id" "$OBS" "$EV"
 }
+
+# Round 139 (C3 = SEC-4; owner): what a phase did not attempt ("<id> <method path>, …"), named on its PHASE line,
+# never counted as passed. Phases protected and ruleset need both branches protected (verify_phase), so there the
+# protection DELETE is sent.
+NOT_ATTEMPTED=""
+readonly NOT_ATTEMPTED_WHERE="sent where the baseline reads the protection: phases protected and ruleset"
+not_attempted_note() { [[ -z "$NOT_ATTEMPTED" ]] || printf '; NOT ATTEMPTED (not passed): %s; their coverage pending (%s)' "$NOT_ATTEMPTED" "$NOT_ATTEMPTED_WHERE"; }
 
 t_B12() {
   printf '{"required_status_checks":null,"enforce_admins":false,"required_pull_request_reviews":null,"restrictions":null}\n' >"$WORK/weak.json"
@@ -4256,8 +4300,9 @@ t_M4() {
 t_M6() { # the owner merges dev into main
   dev_ahead M6-advance
   [[ "$OBS" == allowed ]] || { setup_fail M6 "could not advance dev ($(evidence))"; return; }
-  local title # P1a: stamped, and first, as app_pr's
+  local title c head # P1a: stamped, and first, as app_pr's; round 139: dev's commit read just before, to bind
   title="FRG-26 M6 ($PHASE, $(stamp))"
+  into c ref_commit dev || c=""
   if ! capture owner_gh pr create --title "$title" --repo "$REPO" --base main --head dev \
     --body "FRG-26 throwaway test M6: the owner merges dev into main."; then
     setup_fail M6 "the owner could not open the PR: $(evidence)"
@@ -4267,14 +4312,15 @@ t_M6() { # the owner merges dev into main
   pr="$(printf '%s' "$LAST_OUT" | tail -n 1)"
   pr="${pr##*/}"
   [[ "$pr" =~ ^[0-9]+$ ]] || { setup_fail M6 "unexpected PR URL: $(evidence)"; return; }
-  pr_settled "$pr" "$title" dev main "$OWNER" owner_gh pr create --title "$title" --repo "$REPO" || true
+  pr_settled "$pr" "$title" dev main "$OWNER" "$c" owner_gh pr create --title "$title" --repo "$REPO" || true
   wait_settled "$pr" || { setup_fail M6 "PR never became mergeable"; close_if_open "$pr"; return; }
+  into head pr_head "$pr" || head=""
   capture owner_gh pr merge "$pr" --repo "$REPO" --merge --admin || true
   nap 3
   into facts merge_facts "$pr"
   if [[ "$facts" == MERGED* ]]; then
     OBS=allowed
-    merge_settled "$pr" "$OWNER" owner_gh || true
+    merge_settled "$pr" "$OWNER" owner_gh "$head" || true
   else
     OBS=inconclusive
   fi
@@ -6438,7 +6484,7 @@ cmd_tests() {
       SWEEP_ON_EXIT=""
       sweep_prs
       if app_rate; then say "app allowance after the phase: $RATE_LINE"; fi
-      say "PHASE $PHASE: STOPPED after $id (a failed test stops the phase; only test PRs were closed after it)"
+      say "PHASE $PHASE: STOPPED after $id (a failed test stops the phase; only test PRs were closed after it)$(not_attempted_note)"
       exit 1
     fi
   done
@@ -6446,10 +6492,10 @@ cmd_tests() {
   sweep_prs
   if app_rate; then say "app allowance after the phase: $RATE_LINE"; fi
   if [[ $FAILS -ne 0 ]]; then
-    say "PHASE $PHASE: FAILED at the final cleanup (a test PR may still be open)"
+    say "PHASE $PHASE: FAILED at the final cleanup (a test PR may still be open)$(not_attempted_note)"
     exit 1
   fi
-  say "PHASE $PHASE: ALL PASS"
+  say "PHASE $PHASE: ALL PASS$(not_attempted_note)"
   exit 0
 }
 

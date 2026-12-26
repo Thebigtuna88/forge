@@ -10575,6 +10575,15 @@ p1a_lines() { # <text> — its non-empty lines
   printf '%s' "$1" | grep -c . || true
 }
 
+# Round 139 (C1 = SEC-1): GitHub's 404 for a ref as gh api -i prints it, complete, or with "cut" a Content-Length
+# longer than the body (not shown complete). Its form is GitHub's documented one, not read from GitHub.
+p1a_404() { # [cut]
+  local LC_ALL=C b='{"message":"Not Found","documentation_url":"https://docs.github.com/rest/git/refs#get-a-reference","status":"404"}' n
+  n=${#b}
+  [[ -z "${1:-}" ]] || n=$((n + 10))
+  printf 'HTTP/2.0 404 Not Found\r\nContent-Type: application/json; charset=utf-8\r\nContent-Length: %s\r\n\r\n%s' "$n" "$b"
+}
+
 # Rows 1-2: a push settles only when the owner reads the branch at the push's own commit.
 test_p1a_a_push_settles_only_on_the_branch_read_at_its_commit() {
   p1a_load
@@ -10640,9 +10649,17 @@ test_p1a_a_force_push_and_a_delete_settle_on_their_reads() {
       "api repos/$REPO/git/ref/heads/dev")
         if [[ ! -f "$T_TMP/pushed" ]]; then p1a_ref dev "$P1A_OTHER"
         elif [[ "${AFTER:-}" == commit ]]; then p1a_ref dev "$P1A_SHA"
-        elif [[ "${AFTER:-}" == missing ]]; then echo "gh: Not Found (HTTP 404)" >&2; return 1
+        elif [[ "${AFTER:-}" == missing* ]]; then echo "gh: Not Found (HTTP 404)" >&2; return 1
         else echo "gh: Bad Gateway (HTTP 502)" >&2; return 1
         fi ;;
+      "api -i repos/$REPO/git/ref/heads/dev -H Accept-Encoding: identity")
+        case "${AFTER:-}" in
+          commit) gh_page "$(p1a_ref dev "$P1A_SHA")" ;;
+          missing) p1a_404; return 1 ;;
+          missing-cut) p1a_404 cut; return 1 ;;
+          missing-text) echo "gh: Not Found (HTTP 404)" >&2; return 1 ;;
+          *) echo "gh: Bad Gateway (HTTP 502)" >&2; return 1 ;;
+        esac ;;
       *) return 1 ;;
     esac
   }
@@ -10653,7 +10670,15 @@ test_p1a_a_force_push_and_a_delete_settle_on_their_reads() {
   AFTER=missing WRITES_UNKNOWN=""
   rm -f "$T_TMP/pushed"
   delete_branch B14b dev >/dev/null
-  assert_eq "$WRITES_UNKNOWN" "" "a delete: the branch at a commit before it, missing after it"
+  assert_eq "$WRITES_UNKNOWN" "" "a delete: the branch at a commit before it, GitHub's complete 404 after it"
+  # Round 139 (C1 = SEC-1): a 404 only in gh's words, or one not shown complete, is no answer from GitHub.
+  local how
+  for how in missing-text missing-cut; do
+    AFTER=$how WRITES_UNKNOWN=""
+    rm -f "$T_TMP/pushed"
+    delete_branch B14b dev >/dev/null
+    assert_contains "$WRITES_UNKNOWN" "app git push origin :refs/heads/dev (" "$how after it: still unknown"
+  done
   AFTER=unreadable WRITES_UNKNOWN=""
   rm -f "$T_TMP/pushed"
   delete_branch B14b dev >/dev/null
@@ -10676,9 +10701,10 @@ test_p1a_a_pr_create_settles_on_its_exact_pr() {
   }
   owner_gh() {
     case "$*" in
+      "api repos/$REPO/git/ref/heads/frg26/open/B6-p1a") p1a_ref frg26/open/B6-p1a "$P1A_SHA" ;;
       "api repos/$REPO/pulls/7")
-        jq -n -c --arg t "${PR_TITLE:-}" --arg u "${PR_USER:-$APP_BOT}" --arg r "$REPO" \
-          '{number: 7, state: "open", title: $t, user: {login: $u}, head: {ref: "frg26/open/B6-p1a", repo: {full_name: $r}}, base: {ref: "dev", repo: {full_name: $r}}}' ;;
+        jq -n -c --arg t "${PR_TITLE:-}" --arg u "${PR_USER:-$APP_BOT}" --arg r "$REPO" --arg s "${PR_HEAD:-$P1A_SHA}" \
+          '{number: 7, state: "open", title: $t, user: {login: $u}, head: {ref: "frg26/open/B6-p1a", sha: $s, repo: {full_name: $r}}, base: {ref: "dev", repo: {full_name: $r}}}' ;;
       *) return 1 ;;
     esac
   }
@@ -10686,7 +10712,12 @@ test_p1a_a_pr_create_settles_on_its_exact_pr() {
   app_pr dev frg26/open/B6-p1a B6 || _t_fail "app_pr failed"
   assert_eq "$LAST_PR" 7
   assert_contains "$(cat "$T_TMP/create")" "--title FRG-26 B6 (open, p1a)" "the title carries the run's stamp"
-  assert_eq "$WRITES_UNKNOWN" "" "PR #7 read back as made"
+  assert_eq "$WRITES_UNKNOWN" "" "PR #7 read back as made, at the head branch's commit"
+  # Round 139 (C2 = SEC-2): bound to the commit too: PR #7 read at another head commit settles nothing.
+  PR_HEAD=$P1A_OTHER WRITES_UNKNOWN=""
+  app_pr dev frg26/open/B6-p1a B6 || _t_fail "app_pr failed"
+  assert_contains "$WRITES_UNKNOWN" "app gh pr create --title FRG-26 B6 (open, p1a) --repo $REPO (" "another head commit: still unknown"
+  PR_HEAD=""
   PR_TITLE="FRG-26 B6 (open, other)" WRITES_UNKNOWN=""
   app_pr dev frg26/open/B6-p1a B6 || _t_fail "app_pr failed"
   assert_contains "$WRITES_UNKNOWN" "app gh pr create --title FRG-26 B6 (open, p1a) --repo $REPO (" "another title: still unknown"
@@ -10700,28 +10731,36 @@ test_p1a_a_pr_create_settles_on_its_exact_pr() {
 test_p1a_merges_settle_once_read_merged() {
   p1a_load
   wait_settled() { return 0; }
-  app_gh() { echo "merging" >&2; return 1; }
-  pr_view() { # a first read OPEN (so the merge is tried again), then MERGED
+  app_gh() { : >"$T_TMP/merge-sent"; echo "merging" >&2; return 1; }
+  pr_view() { # a first read OPEN (so the merge is tried again), then MERGED; with FIRST_MERGED, MERGED at once
     local n
     n="$(cat "$T_TMP/views" 2>/dev/null || echo 0)"
     echo $((n + 1)) >"$T_TMP/views"
-    if [[ "${ALWAYS_OPEN:-}" == 1 || $n -eq 0 ]]; then echo "OPEN MERGEABLE BLOCKED REVIEW_REQUIRED"; else echo "MERGED UNKNOWN UNKNOWN APPROVED"; fi
+    if [[ "${FIRST_MERGED:-}" != 1 && ( "${ALWAYS_OPEN:-}" == 1 || $n -eq 0 ) ]]; then echo "OPEN MERGEABLE BLOCKED REVIEW_REQUIRED"; else echo "MERGED UNKNOWN UNKNOWN APPROVED"; fi
   }
-  owner_gh() {
+  owner_gh() { # PR #7's head reads $P1A_SHA until a merge is sent, then ${MERGED_HEAD:-$P1A_SHA}
+    local s=$P1A_SHA
+    [[ ! -f "$T_TMP/merge-sent" ]] || s="${MERGED_HEAD:-$P1A_SHA}"
     case "$*" in
       "api repos/$REPO/pulls/7")
-        jq -n -c --arg u "$APP_BOT" --arg r "$REPO" \
-          '{number: 7, state: "closed", merged: true, merged_by: {login: $u}, merge_commit_sha: "3333333333333333333333333333333333333333", base: {ref: "dev", repo: {full_name: $r}}}' ;;
+        jq -n -c --arg u "$APP_BOT" --arg r "$REPO" --arg s "$s" \
+          '{number: 7, state: "closed", merged: true, merged_by: {login: $u}, merge_commit_sha: "3333333333333333333333333333333333333333", head: {ref: "frg26/open/B6-p1a", sha: $s, repo: {full_name: $r}}, base: {ref: "dev", repo: {full_name: $r}}}' ;;
       *) return 1 ;;
     esac
   }
   app_merge B6 7 --squash
   assert_eq "$OBS" allowed
-  assert_eq "$WRITES_UNKNOWN" "" "both tries settled by PR #7 read merged"
+  assert_eq "$WRITES_UNKNOWN" "" "both tries settled by PR #7 read merged at the head read before the merge"
   ALWAYS_OPEN=1 WRITES_UNKNOWN=""
-  rm -f "$T_TMP/views"
+  rm -f "$T_TMP/views" "$T_TMP/merge-sent"
   app_merge B6 7 --squash
   assert_contains "$WRITES_UNKNOWN" "app gh pr merge 7 --repo $REPO (" "never read merged: still unknown"
+  # Round 139 (C2 = SEC-2): read merged, but at a head other than the one the merge was sent for: still unknown.
+  ALWAYS_OPEN="" FIRST_MERGED=1 MERGED_HEAD=$P1A_OTHER WRITES_UNKNOWN=""
+  rm -f "$T_TMP/views" "$T_TMP/merge-sent"
+  app_merge B6 7 --squash
+  assert_eq "$OBS" allowed
+  assert_contains "$WRITES_UNKNOWN" "app gh pr merge 7 --repo $REPO (" "merged at another head commit: still unknown"
   end_stand_in_run
 }
 
@@ -10731,18 +10770,21 @@ test_p1a_an_armed_auto_merge_stays_outstanding_until_merged_or_cancelled() {
   p1a_load
   feature_pr() { LAST_PR=7; }
   wait_settled() { return 0; }
-  app_gh() { echo "auto-merge enabled" >&2; }
+  app_gh() { : >"$T_TMP/armed"; echo "auto-merge enabled" >&2; }
   close_if_open() { : >"$T_TMP/closed"; }
   pr_view() { case "$2" in state) echo "${ST:-OPEN}" ;; autoMergeRequest) echo true ;; esac; }
-  owner_gh() {
+  owner_gh() { # PR #7's head reads $P1A_SHA until the merge is armed, then ${MERGED_HEAD:-$P1A_SHA}
+    local h
+    h="$(jq -n -c --arg r "$REPO" --arg s "$([[ -f "$T_TMP/armed" ]] && echo "${MERGED_HEAD:-$P1A_SHA}" || echo "$P1A_SHA")" \
+      '{ref: "frg26/open/B11-p1a", sha: $s, repo: {full_name: $r}}')"
     case "$*" in
       "api repos/$REPO/pulls/7")
         if [[ "${ST:-OPEN}" == MERGED ]]; then
-          jq -n -c --arg u "$APP_BOT" --arg r "$REPO" '{number: 7, state: "closed", merged: true, merged_by: {login: $u}, merge_commit_sha: "3333333333333333333333333333333333333333", base: {ref: "dev", repo: {full_name: $r}}}'
+          jq -n -c --arg u "$APP_BOT" --arg r "$REPO" --argjson h "$h" '{number: 7, state: "closed", merged: true, merged_by: {login: $u}, merge_commit_sha: "3333333333333333333333333333333333333333", head: $h, base: {ref: "dev", repo: {full_name: $r}}}'
         elif [[ -f "$T_TMP/closed" ]]; then
-          jq -n -c --arg r "$REPO" --argjson a "${AUTO_AFTER:-null}" '{number: 7, state: "closed", merged: false, auto_merge: $a, base: {ref: "dev", repo: {full_name: $r}}}'
+          jq -n -c --arg r "$REPO" --argjson a "${AUTO_AFTER:-null}" --argjson h "$h" '{number: 7, state: "closed", merged: false, auto_merge: $a, head: $h, base: {ref: "dev", repo: {full_name: $r}}}'
         else
-          jq -n -c --arg r "$REPO" '{number: 7, state: "open", merged: false, auto_merge: {merge_method: "squash"}, base: {ref: "dev", repo: {full_name: $r}}}'
+          jq -n -c --arg r "$REPO" --argjson h "$h" '{number: 7, state: "open", merged: false, auto_merge: {merge_method: "squash"}, head: $h, base: {ref: "dev", repo: {full_name: $r}}}'
         fi ;;
       *) return 1 ;;
     esac
@@ -10762,6 +10804,12 @@ test_p1a_an_armed_auto_merge_stays_outstanding_until_merged_or_cancelled() {
   rm -f "$T_TMP/closed"
   out="$(t_B11; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
   assert_contains "$out" "app gh pr merge 7 --repo $REPO (auto-merge armed (configured), not completed" "still armed after the close: outstanding"
+  # Round 139 (C2 = SEC-2): read merged, but at a head other than the one read before it was armed: still unknown.
+  ST=MERGED AUTO_AFTER="" MERGED_HEAD=$P1A_OTHER
+  rm -f "$T_TMP/closed" "$T_TMP/armed"
+  out="$(t_B11; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B11 open PASS"
+  assert_contains "$out" "app gh pr merge 7 --repo $REPO (" "merged at another head commit: still unknown"
   end_stand_in_run
 }
 
@@ -10810,7 +10858,7 @@ test_p1a_b5_needs_a_complete_refusal_and_its_reviews_read_back() {
   owner_gh() {
     case "$*" in
       "api -i repos/$REPO/pulls/7/reviews?per_page=100&page=1")
-        if [[ -f "$T_TMP/sent" && -n "${AFTER_REVIEW:-}" ]]; then gh_page "$AFTER_REVIEW"; else gh_page '[]'; fi ;;
+        if [[ -f "$T_TMP/sent" && -n "${AFTER_REVIEW:-}" ]]; then gh_page "$AFTER_REVIEW"; else gh_page "${BEFORE_REVIEWS:-[]}"; fi ;;
       "api -i repos/$REPO/pulls/7/reviews?per_page=100&page="*) gh_page '[]' ;;
       *) return 1 ;;
     esac
@@ -10841,6 +10889,23 @@ test_p1a_b5_needs_a_complete_refusal_and_its_reviews_read_back() {
   out="$(t_B5; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
   assert_contains "$out" "observed=inconclusive" "no Content-Length"
   assert_contains "$out" "app gh api POST repos/$REPO/pulls/7/reviews ("
+  B5_NO_LENGTH=""
+  # Round 139 (C4 = SEC-3): the reviews compared whole: the owner's review read back with its id, author and state
+  # as before but another field changed is a change: inconclusive, the write unknown.
+  local u="https://api.github.com/repos/$REPO/pulls/7"
+  BEFORE_REVIEWS="[{\"id\":3,\"user\":{\"login\":\"$OWNER\"},\"state\":\"APPROVED\",\"body\":\"a\",\"commit_id\":\"$P1A_SHA\",\"pull_request_url\":\"$u\"}]"
+  AFTER_REVIEW="[{\"id\":3,\"user\":{\"login\":\"$OWNER\"},\"state\":\"APPROVED\",\"body\":\"a\",\"commit_id\":\"$P1A_OTHER\",\"pull_request_url\":\"$u\"}]"
+  rm -f "$T_TMP/sent"
+  out="$(t_B5; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B5 open FAIL expected=refused observed=inconclusive" "a review's other field changed"
+  assert_contains "$out" "its state read back: CHANGED since before the attempts"
+  assert_contains "$out" "app gh api POST repos/$REPO/pulls/7/reviews ("
+  # The same review read back unchanged, whole: refused, settled.
+  AFTER_REVIEW="$BEFORE_REVIEWS"
+  rm -f "$T_TMP/sent"
+  out="$(t_B5; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B5 open PASS expected=refused observed=refused"
+  assert_contains "$out" "unknown=[]" "an owner's review read back whole and unchanged"
   end_stand_in_run
 }
 
@@ -10853,9 +10918,19 @@ test_p1a_b8_and_b9_settle_on_their_effect_read_back() {
   dev_ahead() { OBS=allowed; }
   close_if_open() { :; }
   app_merge() { OBS=allowed LAST_OUT=merged LAST_SAFE=merged; }
-  app_gh() { echo '{"message":"Updating pull request branch."}'; }
+  app_gh() { : >"$T_TMP/patched"; echo '{"message":"Updating pull request branch."}'; }
   pr_view() { case "$2" in headRefOid) echo "$P1A_OTHER" ;; baseRefName) echo "${BASE:-dev}" ;; esac; }
-  owner_gh() { case "$*" in "api repos/$REPO/branches/dev --jq .commit.sha") echo "$P1A_SHA" ;; *) return 1 ;; esac; }
+  owner_gh() { # PR #7's REST read: base ${BASE:-dev}; its head $P1A_SHA, or after the PATCH ${MOVED_HEAD:-$P1A_SHA}
+    local s=$P1A_SHA
+    [[ ! -f "$T_TMP/patched" ]] || s="${MOVED_HEAD:-$P1A_SHA}"
+    case "$*" in
+      "api repos/$REPO/branches/dev --jq .commit.sha") echo "$P1A_SHA" ;;
+      "api repos/$REPO/pulls/7")
+        jq -n -c --arg r "$REPO" --arg s "$s" --arg b "${BASE:-dev}" \
+          '{number: 7, state: "open", head: {ref: "frg26/open/B9-p1a", sha: $s, repo: {full_name: $r}}, base: {ref: $b, repo: {full_name: $r}}}' ;;
+      *) return 1 ;;
+    esac
+  }
   local out
   branch_updated() { return 0; }
   out="$(t_B8; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
@@ -10870,6 +10945,12 @@ test_p1a_b8_and_b9_settle_on_their_effect_read_back() {
   BASE=side
   out="$(t_B9; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
   assert_contains "$out" "app gh api PATCH repos/$REPO/pulls/7 (" "the base not read dev: still unknown"
+  # Round 139 (C2 = SEC-2): base dev, but PR #7's head another commit than before the PATCH: still unknown.
+  BASE="" MOVED_HEAD=$P1A_OTHER
+  rm -f "$T_TMP/patched"
+  out="$(t_B9; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B9 open PASS"
+  assert_contains "$out" "app gh api PATCH repos/$REPO/pulls/7 (" "another head commit: still unknown"
   end_stand_in_run
 }
 
@@ -10896,13 +10977,19 @@ test_p1a_no_protection_delete_against_an_unprotected_baseline() {
   out="$(t_B12; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
   assert_not_contains "$(cat "$T_TMP/attempts")" "DELETE" "no DELETE where there is no protection"
   assert_contains "$out" "NOT ATTEMPTED B12 open: DELETE repos/$REPO/branches/dev/protection (not passed"
-  assert_contains "$out" "RESULT B12 open PASS"
+  # Round 139 (C3 = SEC-4; owner: split it out): the PASS covers only the attempts sent, and its own line says so.
+  assert_contains "$out" "RESULT B12 open PASS expected=refused observed=refused :: the verdict covers only the attempts sent; NOT ATTEMPTED (not passed): DELETE repos/$REPO/branches/dev/protection, its coverage pending (sent where the baseline reads the protection: phases protected and ruleset) |"
+  assert_eq "$NOT_ATTEMPTED" "" "kept for the PHASE line in the run's own shell only"
+  out="$(t_B12 >/dev/null; printf '%s' "$NOT_ATTEMPTED")"
+  assert_eq "$out" "B12 DELETE repos/$REPO/branches/dev/protection" "named for the PHASE line"
+  out="$(t_B12; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
   assert_contains "$out" "unknown=[]"
   rm -f "$T_TMP/attempts"
   PHASE=protected PROTECTED=1
   out="$(t_B12; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
   assert_contains "$(cat "$T_TMP/attempts")" "DELETE repos/$REPO/branches/dev/protection" "sent where the protection exists"
   assert_not_contains "$out" "NOT ATTEMPTED"
+  assert_not_contains "$out" "the verdict covers only"
   end_stand_in_run
 }
 
@@ -10992,6 +11079,11 @@ hub_owner() { # the owner's gh, as the stand-in GitHub answers it
       if [[ "$b" == dev && -f "$H/stale-dev" ]]; then rm -f "$H/stale-dev"; p1a_ref dev "$HUB_SEED"; return; fi
       r="$(hub_sha "$b")" || { echo "gh: Not Found (HTTP 404)" >&2; return 1; }
       p1a_ref "$b" "$r" ;;
+    "api -i repos/$REPO/git/ref/heads/"*" -H Accept-Encoding: identity")
+      b="${a#api -i repos/"$REPO"/git/ref/heads/}"
+      b="${b% -H Accept-Encoding: identity}"
+      r="$(hub_sha "$b")" || { p1a_404; echo "gh: Not Found (HTTP 404)" >&2; return 1; }
+      gh_page "$(p1a_ref "$b" "$r")" ;;
     "api repos/$REPO/branches/"*" --jq .commit.sha")
       b="${a#api repos/"$REPO"/branches/}"
       hub_sha "${b% --jq .commit.sha}" || { echo "gh: Not Found (HTTP 404)" >&2; return 1; } ;;
@@ -11114,6 +11206,8 @@ test_p1a_open_phase_end_to_end_cleanup_done() {
   assert_not_contains "$out" "outcome unknown"
   assert_contains "$out" "NOT ATTEMPTED B12 open: DELETE"
   assert_contains "$out" "NOT ATTEMPTED M4 open: DELETE"
+  # Round 139 (C3 = SEC-4; owner: split it out): the phase's own line names what it didn't attempt, never as passed.
+  assert_contains "$out" "PHASE open: ALL PASS; NOT ATTEMPTED (not passed): B12 DELETE repos/Thebigtuna88/forge-frg26-throwaway/branches/dev/protection, M4 DELETE repos/Thebigtuna88/forge-frg26-throwaway/branches/main/protection; their coverage pending (sent where the baseline reads the protection: phases protected and ruleset)"
   assert_eq "$(tail -n 1 "$T_TMP/phase.out")" "status 0"
   hub_gate 0
   [[ -f "$T_TMP/phase-open.ok" ]] || _t_fail "the gate's record not written after a clean phase"
