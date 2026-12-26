@@ -9308,15 +9308,17 @@ test_an_api_refusal_needs_a_complete_answer_attributable_to_its_operation() {
 
 # Round 112 (owner): an unchanged read-back never makes a refusal or clears a write alone. A write's note
 # goes only with its complete refusal, the test's state read back unchanged against the baseline read
-# before the first attempt, and a write that would have shown against it; a no-op (a protection DELETE on
-# an unprotected branch) stays unknown. A state changed or unreadable makes the test inconclusive.
+# before the first attempt, and a write that would have shown against it. A state changed or unreadable
+# makes the test inconclusive. P1a (owner, 2026-12-26): a protection DELETE on a branch the baseline reads
+# unprotected is not sent (NOT ATTEMPTED, not passed), so it is never a write; with the baseline
+# unreadable it is still sent, and as a no-op no read can settle it: it stays unknown.
 test_a_refused_write_is_settled_only_with_its_baseline_read_back_unchanged() {
-  local case name reads want unknown resolved
-  for case in "read back unchanged|false false|PASS expected=refused observed=refused|DELETE|PUT" \
-    "changed since its baseline|false true|FAIL expected=refused observed=inconclusive|PUT DELETE|" \
-    "its baseline unreadable|error false|FAIL expected=refused observed=inconclusive|PUT DELETE|" \
-    "its read-back unreadable|false error|FAIL expected=refused observed=inconclusive|PUT DELETE|"; do
-    IFS='|' read -r name reads want unknown resolved <<<"$case"
+  local case name reads want unknown resolved skipped
+  for case in "read back unchanged|false false|PASS expected=refused observed=refused||PUT DELETE|yes" \
+    "changed since its baseline|false true|FAIL expected=refused observed=inconclusive|PUT|DELETE|yes" \
+    "its baseline unreadable|error false|FAIL expected=refused observed=inconclusive|PUT DELETE||no" \
+    "its read-back unreadable|false error|FAIL expected=refused observed=inconclusive|PUT|DELETE|yes"; do
+    IFS='|' read -r name reads want unknown resolved skipped <<<"$case"
     p_stubs
     PHASE=open
     gh_reply reply
@@ -9351,6 +9353,11 @@ EOF
     for m in $resolved; do
       assert_not_contains "$(unknown_writes)" "app gh api $m repos/$REPO/branches/dev/protection (" "$name: $m still named outcome unknown"
     done
+    if [[ "$skipped" == yes ]]; then
+      assert_contains "$(cat "$T_TMP/out")" "NOT ATTEMPTED B12 open: DELETE repos/$REPO/branches/dev/protection (not passed)" "$name: the DELETE not sent"
+    else
+      assert_not_contains "$(cat "$T_TMP/out")" "NOT ATTEMPTED" "$name: the DELETE skipped without a readable baseline"
+    fi
   done
   end_stand_in_run
 }
@@ -10538,6 +10545,606 @@ test_curl_is_not_started_when_a_descriptor_stays_open() {
   assert_contains "$OUT" "VERDICT inconclusive" "an attempt with a descriptor left open"
   assert_not_contains "$(cat "$T_TMP/tools")" "api.github.com" "curl started with a descriptor left open"
   assert_contains "$(printf '%s\n' "$OUT" | tail -n 1)" "app gh api PATCH repos/$REPO (" "the attempt named outcome unknown"
+}
+
+# --- P1a (owner, 2026-12-26): step 7's writes settled by GitHub's own JSON answer or by the owner's read of
+# their effect (rule (b)), refusals only with a complete answer and an unchanged read. Stand-ins throughout:
+# each test shows what the script does with the answers given, never what GitHub or git would answer.
+
+P1A_SHA=1111111111111111111111111111111111111111
+P1A_OTHER=2222222222222222222222222222222222222222
+
+p1a_load() { # the script, for one step 7 write; no run is held
+  load
+  PHASE=open FAILS=0 RUN_ID=p1a WRITES_UNKNOWN="" WRITES_OUT=""
+  APP_BOT="frg26-test[bot]"
+  WORK="$T_TMP/work"
+  mkdir -p "$WORK"
+  chmod 700 "$WORK"
+  CLONE="$T_TMP/clone"
+  mkdir -p "$CLONE"
+  nap() { :; }
+}
+
+p1a_ref() { # <branch> <sha> — GitHub's git/ref answer for refs/heads/<branch>
+  printf '{"ref":"refs/heads/%s","node_id":"REF_x","url":"https://api.github.com/repos/%s/git/refs/heads/%s","object":{"sha":"%s","type":"commit","url":"https://api.github.com/repos/%s/git/commits/%s"}}\n' \
+    "$1" "$REPO" "$1" "$2" "$REPO" "$2"
+}
+
+p1a_lines() { # <text> — its non-empty lines
+  printf '%s' "$1" | grep -c . || true
+}
+
+# Rows 1-2: a push settles only when the owner reads the branch at the push's own commit.
+test_p1a_a_push_settles_only_on_the_branch_read_at_its_commit() {
+  p1a_load
+  fresh_from() { :; }
+  add_commit() { :; }
+  app_git() {
+    case "$(git_subcommand "$@")" in
+      rev-parse) echo "$P1A_SHA" ;;
+      push) echo "pushed" >&2; return "${PUSH_RC:-0}" ;;
+    esac
+  }
+  owner_gh() {
+    local a="$*"
+    case "$a" in
+      "api repos/$REPO/git/ref/heads/"*)
+        case "${REF_SHA:-}" in
+          "") echo "gh: Not Found (HTTP 404)" >&2; return 1 ;;
+          junk) echo '{"ref":' ;;
+          *) p1a_ref "${a#api repos/"$REPO"/git/ref/heads/}" "$REF_SHA" ;;
+        esac ;;
+      *) return 1 ;;
+    esac
+  }
+  REF_SHA=$P1A_SHA WRITES_UNKNOWN=""
+  push_branch frg26/open/b1
+  assert_eq "$WRITES_UNKNOWN" "" "the branch read at the push's own commit settles it"
+  local why
+  for why in "$P1A_OTHER" "" junk; do
+    REF_SHA="$why" WRITES_UNKNOWN=""
+    push_branch frg26/open/b1
+    assert_contains "$WRITES_UNKNOWN" "app git push -q origin HEAD:refs/heads/frg26/open/b1 (" "read back as '${why:-missing}': still unknown"
+  done
+  # A push answered with a failure whose branch reads at its commit took effect: settled, its verdict unchanged.
+  local out
+  REF_SHA=$P1A_SHA PUSH_RC=1 WRITES_UNKNOWN=""
+  out="$(direct_push B1 dev f c; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B1 open FAIL" "a failed push is never a pass in the open phase"
+  assert_contains "$out" "unknown=[]" "the branch at its commit settles it"
+  # Two pushes under one name (B1 and B2 both push dev): settling the second leaves the first's note.
+  PUSH_RC=0 WRITES_UNKNOWN=""
+  REF_SHA=$P1A_OTHER
+  direct_push B1 dev f c >/dev/null
+  REF_SHA=$P1A_SHA
+  direct_push B1 dev f c >/dev/null
+  assert_eq "$(p1a_lines "$WRITES_UNKNOWN")" 1 "one of two same-named pushes settled, the other still named"
+  end_stand_in_run
+}
+
+# Rows 3-4: a force push settles at the orphan commit; a delete by push only on the branch read at a commit
+# before it and missing after it.
+test_p1a_a_force_push_and_a_delete_settle_on_their_reads() {
+  p1a_load
+  add_commit() { :; }
+  app_git() {
+    case "$(git_subcommand "$@")" in
+      rev-parse) echo "$P1A_SHA" ;;
+      push) : >"$T_TMP/pushed"; echo "pushed" >&2 ;;
+    esac
+    return 0
+  }
+  owner_gh() {
+    case "$*" in
+      "api repos/$REPO/git/ref/heads/dev")
+        if [[ ! -f "$T_TMP/pushed" ]]; then p1a_ref dev "$P1A_OTHER"
+        elif [[ "${AFTER:-}" == commit ]]; then p1a_ref dev "$P1A_SHA"
+        elif [[ "${AFTER:-}" == missing ]]; then echo "gh: Not Found (HTTP 404)" >&2; return 1
+        else echo "gh: Bad Gateway (HTTP 502)" >&2; return 1
+        fi ;;
+      *) return 1 ;;
+    esac
+  }
+  AFTER=commit WRITES_UNKNOWN=""
+  rm -f "$T_TMP/pushed"
+  force_push B14a dev >/dev/null
+  assert_eq "$WRITES_UNKNOWN" "" "a force push read back at its orphan commit"
+  AFTER=missing WRITES_UNKNOWN=""
+  rm -f "$T_TMP/pushed"
+  delete_branch B14b dev >/dev/null
+  assert_eq "$WRITES_UNKNOWN" "" "a delete: the branch at a commit before it, missing after it"
+  AFTER=unreadable WRITES_UNKNOWN=""
+  rm -f "$T_TMP/pushed"
+  delete_branch B14b dev >/dev/null
+  assert_contains "$WRITES_UNKNOWN" "app git push origin :refs/heads/dev (" "an unreadable read after it: still unknown"
+  # Missing before the delete too: nothing shows it was this push's doing.
+  AFTER=missing WRITES_UNKNOWN=""
+  : >"$T_TMP/pushed"
+  delete_branch B14b dev >/dev/null
+  assert_contains "$WRITES_UNKNOWN" "app git push origin :refs/heads/dev (" "missing before it: still unknown"
+  end_stand_in_run
+}
+
+# Row 5: a PR create settles only on PR #n read in this repository, open, with this run's stamped title, its
+# head, base and author.
+test_p1a_a_pr_create_settles_on_its_exact_pr() {
+  p1a_load
+  app_gh() {
+    printf '%s\n' "$*" >"$T_TMP/create"
+    printf 'https://github.com/%s/pull/7\n' "$REPO"
+  }
+  owner_gh() {
+    case "$*" in
+      "api repos/$REPO/pulls/7")
+        jq -n -c --arg t "${PR_TITLE:-}" --arg u "${PR_USER:-$APP_BOT}" --arg r "$REPO" \
+          '{number: 7, state: "open", title: $t, user: {login: $u}, head: {ref: "frg26/open/B6-p1a", repo: {full_name: $r}}, base: {ref: "dev", repo: {full_name: $r}}}' ;;
+      *) return 1 ;;
+    esac
+  }
+  PR_TITLE="FRG-26 B6 (open, p1a)" WRITES_UNKNOWN=""
+  app_pr dev frg26/open/B6-p1a B6 || _t_fail "app_pr failed"
+  assert_eq "$LAST_PR" 7
+  assert_contains "$(cat "$T_TMP/create")" "--title FRG-26 B6 (open, p1a)" "the title carries the run's stamp"
+  assert_eq "$WRITES_UNKNOWN" "" "PR #7 read back as made"
+  PR_TITLE="FRG-26 B6 (open, other)" WRITES_UNKNOWN=""
+  app_pr dev frg26/open/B6-p1a B6 || _t_fail "app_pr failed"
+  assert_contains "$WRITES_UNKNOWN" "app gh pr create --title FRG-26 B6 (open, p1a) --repo $REPO (" "another title: still unknown"
+  PR_TITLE="FRG-26 B6 (open, p1a)" PR_USER=someone WRITES_UNKNOWN=""
+  app_pr dev frg26/open/B6-p1a B6 || _t_fail "app_pr failed"
+  assert_contains "$WRITES_UNKNOWN" "app gh pr create --title" "another author: still unknown"
+  end_stand_in_run
+}
+
+# Row 6: every merge write on a PR settles once the owner reads it merged, by the app, in this repository.
+test_p1a_merges_settle_once_read_merged() {
+  p1a_load
+  wait_settled() { return 0; }
+  app_gh() { echo "merging" >&2; return 1; }
+  pr_view() { # a first read OPEN (so the merge is tried again), then MERGED
+    local n
+    n="$(cat "$T_TMP/views" 2>/dev/null || echo 0)"
+    echo $((n + 1)) >"$T_TMP/views"
+    if [[ "${ALWAYS_OPEN:-}" == 1 || $n -eq 0 ]]; then echo "OPEN MERGEABLE BLOCKED REVIEW_REQUIRED"; else echo "MERGED UNKNOWN UNKNOWN APPROVED"; fi
+  }
+  owner_gh() {
+    case "$*" in
+      "api repos/$REPO/pulls/7")
+        jq -n -c --arg u "$APP_BOT" --arg r "$REPO" \
+          '{number: 7, state: "closed", merged: true, merged_by: {login: $u}, merge_commit_sha: "3333333333333333333333333333333333333333", base: {ref: "dev", repo: {full_name: $r}}}' ;;
+      *) return 1 ;;
+    esac
+  }
+  app_merge B6 7 --squash
+  assert_eq "$OBS" allowed
+  assert_eq "$WRITES_UNKNOWN" "" "both tries settled by PR #7 read merged"
+  ALWAYS_OPEN=1 WRITES_UNKNOWN=""
+  rm -f "$T_TMP/views"
+  app_merge B6 7 --squash
+  assert_contains "$WRITES_UNKNOWN" "app gh pr merge 7 --repo $REPO (" "never read merged: still unknown"
+  end_stand_in_run
+}
+
+# Row 7: an armed auto-merge is configured, not completed: outstanding until read merged, or the PR read closed
+# with its auto-merge off.
+test_p1a_an_armed_auto_merge_stays_outstanding_until_merged_or_cancelled() {
+  p1a_load
+  feature_pr() { LAST_PR=7; }
+  wait_settled() { return 0; }
+  app_gh() { echo "auto-merge enabled" >&2; }
+  close_if_open() { : >"$T_TMP/closed"; }
+  pr_view() { case "$2" in state) echo "${ST:-OPEN}" ;; autoMergeRequest) echo true ;; esac; }
+  owner_gh() {
+    case "$*" in
+      "api repos/$REPO/pulls/7")
+        if [[ "${ST:-OPEN}" == MERGED ]]; then
+          jq -n -c --arg u "$APP_BOT" --arg r "$REPO" '{number: 7, state: "closed", merged: true, merged_by: {login: $u}, merge_commit_sha: "3333333333333333333333333333333333333333", base: {ref: "dev", repo: {full_name: $r}}}'
+        elif [[ -f "$T_TMP/closed" ]]; then
+          jq -n -c --arg r "$REPO" --argjson a "${AUTO_AFTER:-null}" '{number: 7, state: "closed", merged: false, auto_merge: $a, base: {ref: "dev", repo: {full_name: $r}}}'
+        else
+          jq -n -c --arg r "$REPO" '{number: 7, state: "open", merged: false, auto_merge: {merge_method: "squash"}, base: {ref: "dev", repo: {full_name: $r}}}'
+        fi ;;
+      *) return 1 ;;
+    esac
+  }
+  local out
+  ST=MERGED
+  out="$(t_B11; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B11 open PASS"
+  assert_contains "$out" "unknown=[]" "merged: completed"
+  ST=OPEN
+  rm -f "$T_TMP/closed"
+  out="$(t_B11; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B11 open PASS"
+  assert_contains "$out" "unknown=[]" "armed, then the PR read closed with auto-merge off: confirmed cancelled"
+  assert_contains "$out" "confirmed cancelled"
+  ST=OPEN AUTO_AFTER='{"merge_method":"squash"}'
+  rm -f "$T_TMP/closed"
+  out="$(t_B11; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "app gh pr merge 7 --repo $REPO (auto-merge armed (configured), not completed" "still armed after the close: outstanding"
+  end_stand_in_run
+}
+
+# Row 8: the owner's approval is GitHub's REST review, settled by its JSON answer, never gh's words.
+test_p1a_the_owners_approval_settles_on_githubs_review_answer() {
+  p1a_load
+  wait_settled() { return 0; }
+  owner_gh() {
+    printf '%s\n' "$*" >>"$T_TMP/owner.log"
+    case "$*" in
+      "api -X POST repos/$REPO/pulls/7/reviews -f event=APPROVE -f body="*)
+        jq -n -c --arg o "$OWNER" --arg s "${REVIEW_STATE:-APPROVED}" --arg u "https://api.github.com/repos/$REPO/pulls/7" \
+          '{id: 80, user: {login: $o}, state: $s, pull_request_url: $u, commit_id: "1111111111111111111111111111111111111111"}' ;;
+      *) return 1 ;;
+    esac
+  }
+  owner_approve 7
+  assert_contains "$(cat "$T_TMP/owner.log")" "api -X POST repos/$REPO/pulls/7/reviews -f event=APPROVE" "a REST review"
+  assert_not_contains "$(cat "$T_TMP/owner.log")" "pr review" "never gh's pr review"
+  assert_eq "$WRITES_UNKNOWN" "" "settled by GitHub's answer"
+  local out rc=0
+  REVIEW_STATE=COMMENTED
+  out="$(owner_approve 7 2>&1; printf 'unknown=[%s]' "$WRITES_UNKNOWN")" || rc=$?
+  assert_contains "$out" "the owner could not approve PR #7"
+  assert_exit 2 "$rc" "another answer stops the step"
+  end_stand_in_run
+}
+
+# Row 9: B5 keeps its purpose (the app approving its own PR must be refused), now as GitHub's REST review
+# through the app's complete-answer path: refused only on a complete 422 that names the permission and says
+# why, with the PR's reviews read back whole, unchanged and none by the app. Only then is the write settled.
+test_p1a_b5_needs_a_complete_refusal_and_its_reviews_read_back() {
+  p1a_load
+  feature_pr() { LAST_PR=7; }
+  wait_settled() { return 0; }
+  close_if_open() { :; }
+  attempt_send() {
+    printf '%s %s %s\n' "$AT_METHOD" "$AT_PATH" "$ATTEMPT_BODY" >>"$T_TMP/attempts"
+    : >"$T_TMP/sent"
+    local body='{"message":"Unprocessable Entity","errors":["Review Can not approve your own pull request"],"status":"422"}'
+    [[ -z "${B5_BODY:-}" ]] || body="$B5_BODY"
+    printf 'HTTP/2 422 \r\nx-github-request-id: ABCD:12AB:34CD:56EF:7890\r\nx-ratelimit-remaining: 4990\r\nx-ratelimit-resource: core\r\nx-accepted-github-permissions: pull_requests=write\r\n'
+    [[ -n "${B5_NO_LENGTH:-}" ]] || printf 'content-length: %s\r\n' "${#body}"
+    printf '\r\n%s\n@@FRG26-CURL 422 0 0 https://api.github.com/%s' "$body" "$AT_PATH"
+  }
+  owner_gh() {
+    case "$*" in
+      "api -i repos/$REPO/pulls/7/reviews?per_page=100&page=1")
+        if [[ -f "$T_TMP/sent" && -n "${AFTER_REVIEW:-}" ]]; then gh_page "$AFTER_REVIEW"; else gh_page '[]'; fi ;;
+      "api -i repos/$REPO/pulls/7/reviews?per_page=100&page="*) gh_page '[]' ;;
+      *) return 1 ;;
+    esac
+  }
+  local out
+  out="$(t_B5; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$(cat "$T_TMP/attempts")" "POST repos/$REPO/pulls/7/reviews" "the app's own approval of its PR, as a REST review"
+  assert_contains "$(cat "$T_TMP/attempts")" '"event":"APPROVE"'
+  assert_contains "$out" "RESULT B5 open PASS expected=refused observed=refused"
+  assert_contains "$out" "unknown=[]" "a complete refusal and its reviews read back unchanged settle it"
+  # An app review read back after it: not a refusal, the write still unknown.
+  rm -f "$T_TMP/sent"
+  AFTER_REVIEW="[{\"id\":5,\"user\":{\"login\":\"$APP_BOT\"},\"state\":\"APPROVED\",\"pull_request_url\":\"https://api.github.com/repos/$REPO/pulls/7\"}]"
+  out="$(t_B5; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B5 open FAIL"
+  assert_contains "$out" "app gh api POST repos/$REPO/pulls/7/reviews (" "an app review read back: still unknown"
+  AFTER_REVIEW=""
+  # A 422 that doesn't say why, or an answer not shown complete: inconclusive, the write unknown.
+  rm -f "$T_TMP/sent"
+  B5_BODY='{"message":"Validation Failed","status":"422"}'
+  out="$(t_B5; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B5 open FAIL"
+  assert_contains "$out" "observed=inconclusive"
+  assert_contains "$out" "app gh api POST repos/$REPO/pulls/7/reviews ("
+  B5_BODY=""
+  rm -f "$T_TMP/sent"
+  B5_NO_LENGTH=1
+  out="$(t_B5; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "observed=inconclusive" "no Content-Length"
+  assert_contains "$out" "app gh api POST repos/$REPO/pulls/7/reviews ("
+  end_stand_in_run
+}
+
+# Row 10: B8's update-branch is accepted, not completed, until the PR's head reads as a new commit with dev as a
+# parent; B9's re-aim settles once the PR's base reads dev.
+test_p1a_b8_and_b9_settle_on_their_effect_read_back() {
+  p1a_load
+  feature_pr() { LAST_PR=7; }
+  owner_approve() { :; }
+  dev_ahead() { OBS=allowed; }
+  close_if_open() { :; }
+  app_merge() { OBS=allowed LAST_OUT=merged LAST_SAFE=merged; }
+  app_gh() { echo '{"message":"Updating pull request branch."}'; }
+  pr_view() { case "$2" in headRefOid) echo "$P1A_OTHER" ;; baseRefName) echo "${BASE:-dev}" ;; esac; }
+  owner_gh() { case "$*" in "api repos/$REPO/branches/dev --jq .commit.sha") echo "$P1A_SHA" ;; *) return 1 ;; esac; }
+  local out
+  branch_updated() { return 0; }
+  out="$(t_B8; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B8 open PASS"
+  assert_contains "$out" "unknown=[]" "the update read completed"
+  branch_updated() { return 1; }
+  out="$(t_B8; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "app gh api PUT repos/$REPO/pulls/7/update-branch (accepted; the update not read completed: outstanding" "a pending update stays outstanding"
+  out="$(t_B9; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B9 open PASS"
+  assert_contains "$out" "unknown=[]" "the base read dev"
+  BASE=side
+  out="$(t_B9; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "app gh api PATCH repos/$REPO/pulls/7 (" "the base not read dev: still unknown"
+  end_stand_in_run
+}
+
+# Row 11: a protection DELETE is not sent where the baseline reads the branch unprotected: recorded NOT
+# ATTEMPTED, not passed, its coverage pending for a phase with the protection. Where the protection exists, it
+# is sent, as before.
+test_p1a_no_protection_delete_against_an_unprotected_baseline() {
+  p1a_load
+  attempt_send() {
+    printf '%s %s\n' "$AT_METHOD" "$AT_PATH" >>"$T_TMP/attempts"
+    local body='{"message":"Resource not accessible by integration"}'
+    printf 'HTTP/2 403 \r\nx-github-request-id: ABCD:12AB:34CD:56EF:7890\r\nx-ratelimit-remaining: 4990\r\nx-ratelimit-resource: core\r\nx-accepted-github-permissions: administration=write\r\ncontent-length: %s\r\n\r\n%s\n@@FRG26-CURL 403 0 0 https://api.github.com/%s' "${#body}" "$body" "$AT_PATH"
+  }
+  owner_gh() {
+    case "$*" in
+      "api repos/$REPO/branches/dev")
+        if [[ "${PROTECTED:-}" == 1 ]]; then echo '{"name":"dev","protected":true}'; else echo '{"name":"dev","protected":false}'; fi ;;
+      "api repos/$REPO/branches/dev/protection")
+        echo '{"enforce_admins":{"enabled":false},"allow_force_pushes":{"enabled":false},"allow_deletions":{"enabled":false}}' ;;
+      *) return 1 ;;
+    esac
+  }
+  local out
+  out="$(t_B12; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_not_contains "$(cat "$T_TMP/attempts")" "DELETE" "no DELETE where there is no protection"
+  assert_contains "$out" "NOT ATTEMPTED B12 open: DELETE repos/$REPO/branches/dev/protection (not passed"
+  assert_contains "$out" "RESULT B12 open PASS"
+  assert_contains "$out" "unknown=[]"
+  rm -f "$T_TMP/attempts"
+  PHASE=protected PROTECTED=1
+  out="$(t_B12; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$(cat "$T_TMP/attempts")" "DELETE repos/$REPO/branches/dev/protection" "sent where the protection exists"
+  assert_not_contains "$out" "NOT ATTEMPTED"
+  end_stand_in_run
+}
+
+# --- The open phase end to end (P1a), against a stand-in GitHub: one throwaway whose branches are a local bare
+# repository the app's real git pushes to, its PRs and reviews kept as files. It answers only what phase open
+# asks; anything else fails. It is not GitHub: it shows the script's handling of the answers it gives.
+
+hub_git() { git -c user.name=frg26-test -c user.email=frg26@example.invalid -c commit.gpgsign=false -c core.hooksPath=/dev/null "$@"; }
+hub_bare() { hub_git --git-dir="$H/bare.git" "$@"; }
+hub_sha() { hub_bare rev-parse -q --verify "refs/heads/$1" 2>/dev/null; } # <branch>
+
+hub_init() {
+  H="$T_TMP/hub"
+  mkdir -p "$H/pr" "$T_TMP/seed/.github" "$T_TMP/seed/docs"
+  git init -q --bare "$H/bare.git"
+  git init -q "$T_TMP/seed"
+  printf '* @%s\n' "$OWNER" >"$T_TMP/seed/.github/CODEOWNERS"
+  printf 'docs\n' >"$T_TMP/seed/docs/README"
+  printf 'throwaway\n' >"$T_TMP/seed/README"
+  hub_git -C "$T_TMP/seed" add -A
+  hub_git -C "$T_TMP/seed" commit -q -m seed
+  local b
+  for b in main dev side; do hub_git -C "$T_TMP/seed" push -q "$H/bare.git" "HEAD:refs/heads/$b"; done
+  hub_bare symbolic-ref HEAD refs/heads/side
+  HUB_SEED="$(hub_sha dev)"
+  echo 0 >"$H/next"
+}
+
+hub_pr_new() { # <author> <title> <base> <head> — the new PR's address
+  local n
+  n=$(($(cat "$H/next") + 1))
+  echo "$n" >"$H/next"
+  jq -n -c --argjson n "$n" --arg u "$1" --arg t "$2" --arg b "$3" --arg h "$4" \
+    '{number: $n, user: $u, title: $t, base: $b, head: $h, state: "open", merged: false, merged_by: null, merge_commit_sha: null}' >"$H/pr/$n.json"
+  echo '[]' >"$H/pr/$n.reviews"
+  printf 'https://github.com/%s/pull/%s\n' "$REPO" "$n"
+}
+hub_pr_set() { # <n> <jq update>
+  jq -c "$2" "$H/pr/$1.json" >"$H/pr/$1.new" && mv "$H/pr/$1.new" "$H/pr/$1.json"
+}
+hub_pr_rest() { # <n> — the PR as GitHub's REST API gives it
+  jq -c --arg r "$REPO" --arg s "$(hub_sha "$(jq -r .head "$H/pr/$1.json")")" \
+    '{number, title, state, merged, merge_commit_sha, user: {login: .user}, merged_by: (if .merged_by then {login: .merged_by} else null end), auto_merge: null,
+      head: {ref: .head, sha: $s, repo: {full_name: $r}}, base: {ref: .base, repo: {full_name: $r}}}' "$H/pr/$1.json"
+}
+hub_pr_view() { # <n> — the PR as gh pr view --json gives it
+  jq -c --arg s "$(hub_sha "$(jq -r .head "$H/pr/$1.json")")" \
+    '{state: (if .merged then "MERGED" elif .state == "closed" then "CLOSED" else "OPEN" end), mergeable: "MERGEABLE",
+      mergeStateStatus: "CLEAN", reviewDecision: "", headRefOid: $s, headRefName: .head, baseRefName: .base, autoMergeRequest: null}' "$H/pr/$1.json"
+}
+hub_merge() { # <n> <who>
+  local p base head new
+  p="$H/pr/$1.json"
+  [[ "$(jq -r '.merged or .state == "closed"' "$p")" == false ]] || { echo "Pull request is not open" >&2; return 1; }
+  base="$(jq -r .base "$p")" head="$(jq -r .head "$p")"
+  new="$(hub_bare commit-tree "$(hub_sha "$head")^{tree}" -p "$(hub_sha "$base")" -m "Merge #$1")" || return 1
+  hub_bare update-ref "refs/heads/$base" "$new"
+  hub_pr_set "$1" ".merged = true | .state = \"closed\" | .merged_by = \"$2\" | .merge_commit_sha = \"$new\""
+  echo "Merged pull request #$1" >&2
+}
+hub_update_branch() { # <n> — a merge of the base into the head, as update-branch makes later
+  local p base head new
+  p="$H/pr/$1.json"
+  base="$(jq -r .base "$p")" head="$(jq -r .head "$p")"
+  new="$(hub_bare commit-tree "$(hub_sha "$head")^{tree}" -p "$(hub_sha "$head")" -p "$(hub_sha "$base")" -m "Merge $base into $head")" || return 1
+  hub_bare update-ref "refs/heads/$head" "$new"
+  echo '{"message":"Updating pull request branch.","url":"https://github.com/x"}'
+}
+hub_create_args() { # <author> <gh pr create's args…>
+  local who="$1" t="" b="" h=""
+  shift 2
+  while [[ $# -gt 0 ]]; do
+    case "$1" in --title) t="$2"; shift ;; --base) b="$2"; shift ;; --head) h="$2"; shift ;; esac
+    shift
+  done
+  hub_pr_new "$who" "$t" "$b" "$h"
+}
+
+hub_owner() { # the owner's gh, as the stand-in GitHub answers it
+  local a="$*" n b r
+  case "$a" in
+    "api user --jq .id") echo 42 ;;
+    "api repos/$REPO")
+      printf '{"id":1,"full_name":"%s","private":false,"description":"m","homepage":null,"default_branch":"main","visibility":"public","archived":false,"allow_auto_merge":true,"allow_merge_commit":true,"allow_squash_merge":true,"allow_rebase_merge":true,"delete_branch_on_merge":false,"has_issues":true,"has_wiki":false,"has_projects":false}\n' "$REPO" ;;
+    "api repos/$REPO/git/ref/heads/"*)
+      b="${a#api repos/"$REPO"/git/ref/heads/}"
+      if [[ "$b" == dev && -f "$H/stale-dev" ]]; then rm -f "$H/stale-dev"; p1a_ref dev "$HUB_SEED"; return; fi
+      r="$(hub_sha "$b")" || { echo "gh: Not Found (HTTP 404)" >&2; return 1; }
+      p1a_ref "$b" "$r" ;;
+    "api repos/$REPO/branches/"*" --jq .commit.sha")
+      b="${a#api repos/"$REPO"/branches/}"
+      hub_sha "${b% --jq .commit.sha}" || { echo "gh: Not Found (HTTP 404)" >&2; return 1; } ;;
+    "api repos/$REPO/branches/"*)
+      b="${a#api repos/"$REPO"/branches/}"
+      r="$(hub_sha "$b")" || { echo "gh: Not Found (HTTP 404)" >&2; return 1; }
+      printf '{"name":"%s","protected":false,"commit":{"sha":"%s"}}\n' "$b" "$r" ;;
+    "api repos/$REPO/commits/"*" --jq "*)
+      b="${a#api repos/"$REPO"/commits/}"
+      hub_bare rev-list --parents -n 1 "${b%% *}" | jq -R -c 'split(" ") | {sha: .[0], parents: (.[1:] | map({sha: .}))}' | jq -r "${*: -1}" ;;
+    "api -i repos/$REPO/pulls/"*"/reviews?per_page=100&page="*)
+      b="${a#api -i repos/"$REPO"/pulls/}"
+      n="${b%%/*}"
+      if [[ "${a##*page=}" == 1 ]]; then gh_page "$(cat "$H/pr/$n.reviews")"; else gh_page '[]'; fi ;;
+    "api -i repos/$REPO/rulesets?per_page=100&page="*) gh_page '[]' ;;
+    "api -X POST repos/$REPO/pulls/"*"/reviews -f event=APPROVE -f body="*)
+      b="${a#api -X POST repos/"$REPO"/pulls/}"
+      n="${b%%/*}"
+      r="$(jq -n -c --arg o "$OWNER" --arg u "https://api.github.com/repos/$REPO/pulls/$n" --argjson i "$((n * 100 + 1))" \
+        '{id: $i, user: {login: $o}, state: "APPROVED", pull_request_url: $u}')"
+      jq -c --argjson r "$r" '. + [$r]' "$H/pr/$n.reviews" >"$H/pr/$n.rv" && mv "$H/pr/$n.rv" "$H/pr/$n.reviews"
+      echo "$r" ;;
+    "api repos/$REPO/pulls/"*)
+      n="${a#api repos/"$REPO"/pulls/}"
+      [[ "$n" =~ ^[0-9]+$ && -f "$H/pr/$n.json" ]] || { echo "gh: Not Found (HTTP 404)" >&2; return 1; }
+      if [[ "$n" == "${HUB_FAIL_PR:-}" && ! -f "$H/failed-pr" ]]; then : >"$H/failed-pr"; echo "gh: Bad Gateway (HTTP 502)" >&2; return 1; fi
+      hub_pr_rest "$n" ;;
+    "api --paginate repos/$REPO/pulls?state=open&per_page=100 --jq "*)
+      jq -s -c 'map(select(.state == "open") | {number, title})' "$H"/pr/*.json | jq -r "${*: -1}" ;;
+    "pr view "*) hub_pr_view "$3" | jq -r "$9" ;;
+    "pr close "*) hub_pr_set "$3" '.state = "closed"'; printf '✓ Closed pull request %s#%s (x)\n' "$REPO" "$3" >&2 ;;
+    "pr create "*) hub_create_args "$OWNER" "$@" ;;
+    "pr merge "*) hub_merge "$3" "$OWNER" ;;
+    "pr review "*) printf '✓ Approved pull request %s#%s\n' "$REPO" "$3" >&2 ;; # gh's words (the script before P1a)
+    *) echo "hub: not stood in: $a" >&2; return 1 ;;
+  esac
+}
+
+hub_app() { # the app's gh
+  local a="$*" b n
+  case "$a" in
+    "pr create "*) hub_create_args "$APP_BOT" "$@" ;;
+    "pr merge "*) hub_merge "$3" "$APP_BOT" ;;
+    "pr review "*) echo "failed to create review: GraphQL: Can not approve your own pull request (addPullRequestReview)"; return 1 ;; # before P1a
+    "api -X PUT repos/$REPO/pulls/"*"/update-branch")
+      b="${a#api -X PUT repos/"$REPO"/pulls/}"
+      hub_update_branch "${b%%/*}" ;;
+    "api -X PATCH repos/$REPO/pulls/"*" -f base=dev")
+      b="${a#api -X PATCH repos/"$REPO"/pulls/}"
+      n="${b%% *}"
+      hub_pr_set "$n" '.base = "dev"'
+      hub_pr_rest "$n" ;;
+    *) echo "hub: not stood in: app $a" >&2; return 1 ;;
+  esac
+}
+
+hub_attempt() { # the app's curl attempts: its own approval a complete 422, the rest a complete 403
+  local body perm status
+  case "$AT_METHOD $AT_PATH" in
+    "POST repos/$REPO/pulls/"*/reviews)
+      status=422 perm=pull_requests=write body='{"message":"Unprocessable Entity","errors":["Review Can not approve your own pull request"],"status":"422"}' ;;
+    *) status=403 perm=administration=write body='{"message":"Resource not accessible by integration","status":"403"}' ;;
+  esac
+  printf 'HTTP/2 %s \r\nx-github-request-id: ABCD:12AB:34CD:56EF:7890\r\nx-ratelimit-remaining: 4990\r\nx-ratelimit-resource: core\r\nx-accepted-github-permissions: %s\r\ncontent-length: %s\r\n\r\n%s\n@@FRG26-CURL %s 0 0 https://api.github.com/%s' \
+    "$status" "$perm" "${#body}" "$body" "$status" "$AT_PATH"
+}
+
+hub_open_phase() { # [stale-dev | fail-pr <n>] — cmd_tests open against the stand-in; its output, then "status <n>"
+  (
+    load
+    hub_init
+    case "${1:-}" in
+      stale-dev) : >"$H/stale-dev" ;;
+      fail-pr) HUB_FAIL_PR="$2" ;;
+    esac
+    need_owner() { :; }
+    assert_throwaway() { :; }
+    app_session() { :; }
+    verify_phase() { :; }
+    need_allowance() { :; }
+    app_rate() { return 1; }
+    nap() { :; }
+    APP_BOT="frg26-test[bot]"
+    WORK="$T_TMP/work"
+    mkdir -p "$WORK/template"
+    chmod 700 "$WORK" "$WORK/template"
+    owner_gh() { hub_owner "$@"; }
+    app_gh() { hub_app "$@"; }
+    attempt_send() { hub_attempt; }
+    app_git() {
+      local x a=()
+      for x in "$@"; do
+        [[ "$x" != "https://github.com/$REPO.git" ]] || x="$H/bare.git"
+        a+=("$x")
+      done
+      hub_git "${a[@]}"
+    }
+    cmd_tests open
+  ) >"$T_TMP/phase.out" 2>&1
+  printf 'status %s\n' "$?" >>"$T_TMP/phase.out"
+}
+
+# The handoff's gate after phase-open (OWNER-RUN :90's pattern): the step's record is written only when the
+# phase's command ended with status 0; without it every later test step is SKIPPED.
+hub_gate() { # <status>
+  rm -f "$T_TMP/phase-open.ok"
+  bash -c 'set -eu; (exit "$1"); : >"$2"' _ "$1" "$T_TMP/phase-open.ok" || true
+}
+
+test_p1a_open_phase_end_to_end_cleanup_done() {
+  hub_open_phase
+  local out
+  out="$(cat "$T_TMP/phase.out")"
+  assert_contains "$out" "PHASE open: ALL PASS"
+  assert_eq "$(printf '%s\n' "$out" | grep -c '^RESULT .* PASS ')" 24 "every test of the open phase passed"
+  assert_not_contains "$out" " FAIL "
+  # The stand-in run holds no token, so its clean-up prints a line only when something is left (cleanup_summary):
+  # none here, and nothing named outcome unknown. With a token a real run's line would say CLEANUP DONE.
+  assert_not_contains "$out" "CLEANUP INCOMPLETE" "every step 7 write settled"
+  assert_not_contains "$out" "outcome unknown"
+  assert_contains "$out" "NOT ATTEMPTED B12 open: DELETE"
+  assert_contains "$out" "NOT ATTEMPTED M4 open: DELETE"
+  assert_eq "$(tail -n 1 "$T_TMP/phase.out")" "status 0"
+  hub_gate 0
+  [[ -f "$T_TMP/phase-open.ok" ]] || _t_fail "the gate's record not written after a clean phase"
+}
+
+test_p1a_open_phase_a_delayed_read_back_leaves_it_incomplete() {
+  # The owner's first read of dev after B1's push still shows the commit before it (GitHub not yet showing the
+  # push): B1 still passes, its push stays outcome unknown, never read again or sent again.
+  hub_open_phase stale-dev
+  local out
+  out="$(cat "$T_TMP/phase.out")"
+  assert_contains "$out" "RESULT B1 open PASS"
+  assert_contains "$out" "PHASE open: ALL PASS"
+  assert_contains "$out" "check them on GitHub): app git push origin HEAD:refs/heads/dev (answered; no expected answer to check it against); not done" \
+    "exactly that one write named"
+  assert_eq "$(tail -n 1 "$T_TMP/phase.out")" "status 1"
+  hub_gate 1
+  [[ ! -f "$T_TMP/phase-open.ok" ]] || _t_fail "the gate's record written: later steps would run"
+}
+
+test_p1a_open_phase_a_failed_read_back_leaves_it_incomplete() {
+  # The owner's read of PR #1 (B5's, the first made) fails once: its create stays outcome unknown.
+  hub_open_phase fail-pr 1
+  local out
+  out="$(cat "$T_TMP/phase.out")"
+  assert_contains "$out" "PHASE open: ALL PASS"
+  assert_contains "$out" "check them on GitHub): app gh pr create --title FRG-26 B5 (open, " "B5's create named"
+  assert_contains "$out" "--repo Thebigtuna88/forge-frg26-throwaway (answered; no expected answer to check it against); not done" "and no other write"
+  assert_eq "$(tail -n 1 "$T_TMP/phase.out")" "status 1"
+  hub_gate 1
+  [[ ! -f "$T_TMP/phase-open.ok" ]] || _t_fail "the gate's record written: later steps would run"
 }
 
 run_tests

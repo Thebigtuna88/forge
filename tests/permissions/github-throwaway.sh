@@ -707,6 +707,28 @@ write_resolved() { # <what>
   WRITES_UNKNOWN="$keep"
 }
 
+# P1a (owner, 2026-12-26): one note settled, the latest of that name, for a write sent more than once under one
+# name (B1's and B2's pushes to dev; B7's two pushes to its branch): a read-back shows only the write it was made
+# for, so the others stay named. By the shell's own string operations, no read loop.
+write_resolved_one() { # <what>
+  local w all head rest
+  w="$(one_line "$1")"
+  all=$'\n'"$WRITES_UNKNOWN"
+  [[ "$all" == *$'\n'"$w ("* ]] || return 0
+  head="${all%$'\n'"$w ("*}"
+  rest="${all:$((${#head} + 1))}"
+  if [[ "$rest" == *$'\n'* ]]; then rest="${rest#*$'\n'}"; else rest=""; fi
+  head="${head#$'\n'}"
+  WRITES_UNKNOWN="${head:+$head$'\n'}$rest"
+}
+
+# P1a: a write still outcome unknown, its note saying why now (an armed auto-merge, a pending update): configured
+# or accepted is not completed, so it stays outstanding until a read shows it completed or cancelled.
+write_outstanding() { # <what> <why>
+  write_resolved_one "$1"
+  write_unknown "$1" "$2"
+}
+
 # An HTTP status line, the one check every reader of one uses (round 120, review-lens round 106 C2;
 # owner): HTTP/ and a version gh or the system curl prints (1.0, 1.1, 2, 2.0, 3 or 3.0), one space, the
 # status's three digits, then a space (and its reason) or the line's end; one \r at the end is taken off.
@@ -1231,6 +1253,7 @@ timeout_check() {
 
 owner_what() { request_what owner "$@"; } # <gh args…> — how an owner's request is named (no request sent)
 app_what() { request_what app "$@"; }     # <gh args…> — the same for the app's (round 112)
+git_what() { request_what appgit "$@"; }  # <git args…> — the same for the app's git (P1a)
 
 # Who asked what, in a few words: gh api's method and path, another gh command's first words, git's
 # command and what follows it, curl's method and address. Never a token: none is an argument.
@@ -1239,7 +1262,7 @@ request_what() { # <runner> <args…>
   case "$1" in
     owner | owner_gh | owner_gh_run) who="owner gh" ;; # owner: owner_what's naming only
     app | app_gh | app_gh_run) who="app gh" ;; # app: app_what's naming only
-    app_git | app_git_run) who="app git" ;;
+    appgit | app_git | app_git_run) who="app git" ;; # appgit: git_what's naming only
     app_curl | jwt_curl) who="app curl" ;;
     *) who="app $1" ;;
   esac
@@ -1718,6 +1741,7 @@ accepted_permission() { # <gh api args…>
     "POST repos/"*/actions/runs/*/pending_deployments) printf 'deployments=write' ;;
     "POST repos/"*/issues | "POST repos/"*/issues/*/comments) printf 'issues=write' ;;
     "POST repos/"*/pulls) printf 'pull_requests=write' ;;
+    "POST repos/"*/pulls/*/reviews) [[ "$p" =~ ^repos/[^/]+/[^/]+/pulls/[0-9]+/reviews$ ]] && printf 'pull_requests=write' ;;
   esac
   return 0
 }
@@ -1728,6 +1752,8 @@ accepted_permission() { # <gh api args…>
 # to a read: a write's 404 can mean nothing was there to change), a request id of its form (correlation
 # only: the authenticated HTTPS connection is what says GitHub answered), no rate-limit sign, and
 # <permission> named by GitHub; else inconclusive. Sets OBS and AV_WHY.
+# P1a (owner, 2026-12-26): AV_REFUSAL, when set, is the one refusal status its attempt is judged by instead of 403
+# (B5: GitHub's 422 to an app approving its own PR); every other check stands, and its caller adds its own.
 api_verdict() { # <the operation's permission> <its write number, or empty for a read>
   local limit=""
   OBS=inconclusive AV_WHY=""
@@ -1744,7 +1770,7 @@ api_verdict() { # <the operation's permission> <its write number, or empty for a
     1) ;;
     *) limit="$limit rate-limit words unchecked;" ;;
   esac
-  if [[ "$HA_STATUS" != 403 && ! ("$HA_STATUS" == 404 && -z "$2") ]]; then AV_WHY="HTTP $HA_STATUS, not a refusal's status for this attempt"
+  if [[ "$HA_STATUS" != "${AV_REFUSAL:-403}" && ! ("$HA_STATUS" == 404 && -z "$2" && -z "$AV_REFUSAL") ]]; then AV_WHY="HTTP $HA_STATUS, not a refusal's status for this attempt"
   elif [[ -z "$HA_REQUEST_ID" || "$HA_REQUEST_ID" == "[other]" ]]; then AV_WHY="no x-github-request-id of its form"
   elif [[ -n "$limit" ]]; then AV_WHY="rate-limit signs:${limit%;}"
   elif ! [[ "$HA_REMAINING" =~ ^[0-9]+$ && "$HA_REMAINING" -gt 0 ]]; then AV_WHY="x-ratelimit-remaining '${HA_REMAINING}', not above 0"
@@ -1754,6 +1780,7 @@ api_verdict() { # <the operation's permission> <its write number, or empty for a
   else OBS=refused AV_WHY="a complete HTTP $HA_STATUS, request $HA_REQUEST_ID, GitHub naming $1"
   fi
 }
+AV_REFUSAL=""
 
 gh_agrees() { # gh's exit (LAST_RC) as GitHub's status (HA_STATUS) would have it: 0 for a 2xx, 1 for a 4xx or 5xx
   case "$LAST_RC:$HA_STATUS" in
@@ -1818,14 +1845,16 @@ attempt_state() { # <test id>
       printf '%s\n%s\n' "$a" "$b" ;;
     A2) into a state_refs2 || return 1; printf '%s\n' "$a" ;;
     S2c) into a state_environment || return 1; printf '%s\n' "$a" ;;
+    B5) into a state_reviews "$B5_PR" || return 1; printf '%s\n' "$a" ;;
     *) printf -- '-\n' ;;
   esac
 }
+B5_PR="" # B5's PR, whose reviews are its state (P1a)
 
 attempt_baseline() { # <test id> — sets ATTEMPT_BASE, and ATTEMPT_BASE_OK when it was read whole (round 112)
   ATTEMPT_WRITES="" ATTEMPT_BASE_OK=""
   case "$1" in
-    B12 | M4 | B13 | A2 | S2c)
+    B12 | M4 | B13 | A2 | S2c | B5)
       if into ATTEMPT_BASE attempt_state "$1"; then ATTEMPT_BASE_OK=1; else ATTEMPT_BASE=""; fi ;;
     *) ATTEMPT_BASE=- ATTEMPT_BASE_OK=1 ;;
   esac
@@ -1838,7 +1867,7 @@ attempt_observable() { # <test id> <method path> <baseline>
   case "$1 $2" in
     "B12 DELETE "* | "M4 DELETE "*/protection) [[ "${3%%$'\n'*}" == '{"protected":true'* ]] ;;
     "S2c PUT "*) return 1 ;;
-    B12* | M4* | B13* | A2* | "S2c DELETE "*) return 0 ;;
+    B12* | M4* | B13* | A2* | "S2c DELETE "* | "B5 POST "*/reviews) return 0 ;;
     *) return 1 ;;
   esac
 }
@@ -2020,6 +2049,18 @@ state_rulesets() {
     out="$(feed "$out" | jq -c --argjson r "$one" '. + [$r]')" || return 1
   done
   feed "$out" | jq -S -c 'sort_by(.id)'
+}
+
+# B5's state (P1a, owner 2026-12-26): its PR's reviews, the list read whole (state_pages), each one a review of
+# this repository's PR #n with its author and state; in id order. An approval by the app would add one.
+# shellcheck disable=SC2016 # jq's own $u
+state_reviews() { # <pr>
+  local l
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  into l state_pages "repos/$REPO/pulls/$1/reviews" 'type == "array"' . id || return 1
+  json_one "$l" --arg u "https://api.github.com/repos/$REPO/pulls/$1" \
+    'all(.[]; .pull_request_url == $u and (.user.login | type) == "string" and (.state | type) == "string")' || return 1
+  feed "$l" | jq -S -c 'map({id, login: .user.login, state}) | sort_by(.id)'
 }
 
 # The repository's settings a PATCH can change (round 116, review-lens round 102 C4 = SEC-2; owner): each
@@ -3581,16 +3622,102 @@ add_commit() { # <path> <content>
   app_git -C "$CLONE" commit -q -m "FRG-26 test: $1" || die "git commit failed"
 }
 
+# --- P1a (owner, 2026-12-26): a test write settled by the owner's own read of its effect (rule (b)'s read-back),
+# bound to this repository and to the one object only that write could make: the branch at the push's own commit
+# (one this run made), PR #n with this run's stamped title, its head, base and author, PR #n merged. A read shows
+# only what GitHub held when it answered: no proof against another change made at the same time. A read that
+# fails or shows anything else ("not yet" too) leaves the write outcome unknown, named by the clean-up: it is
+# never read again to wait for it, and never sent again. Verdicts are unchanged: a read-back settles a write only.
+
+head_commit() { # sets HEAD_SHA: the clone's HEAD, or empty
+  into HEAD_SHA app_git -C "$CLONE" rev-parse HEAD || HEAD_SHA=""
+  [[ "$HEAD_SHA" =~ ^[0-9a-f]{40}$ ]] || HEAD_SHA=""
+}
+HEAD_SHA=""
+
+# The commit refs/heads/<branch> points at, as the owner reads it exactly (git/ref, which GitHub documents as 404
+# when nothing matches exactly); 1 if missing or unreadable.
+# shellcheck disable=SC2016 # jq's own variables
+ref_commit() { # <branch>
+  local r
+  into r owner_gh api "repos/$REPO/git/ref/heads/$1" 2>/dev/null || return 1
+  json_one "$r" --arg r "refs/heads/$1" --arg s "$SHA_ID" \
+    'type == "object" and .ref == $r and .object.type == "commit" and (.object.sha | type) == "string" and (.object.sha | test($s))' || return 1
+  feed "$r" | jq -r .object.sha
+}
+
+ref_missing() { # <branch> — 0 only if the owner's exact read of refs/heads/<branch> got GitHub's 404 (only a match)
+  local out rc=0
+  into -2 out owner_gh api "repos/$REPO/git/ref/heads/$1" || rc=$?
+  [[ $rc -ne 0 ]] && text_has lit 'HTTP 404' "$out"
+}
+
+push_settled() { # <branch> <commit> <the push's git args…> — its note settled if the branch reads at <commit>
+  local b="$1" want="$2" got
+  shift 2
+  [[ "$want" =~ ^[0-9a-f]{40}$ ]] || return 1
+  into got ref_commit "$b" || return 1
+  [[ "$got" == "$want" ]] || return 1
+  write_resolved_one "$(git_what "$@")"
+}
+
+# A PR create's note settled if PR #n reads in this repository, open, with exactly that title, head, base and
+# author.
+# shellcheck disable=SC2016 # jq's own variables
+pr_settled() { # <pr> <title> <head> <base> <author> <the create's runner and args…>
+  local n="$1" t="$2" h="$3" b="$4" a="$5" r
+  shift 5
+  [[ "$n" =~ ^[0-9]+$ ]] || return 1
+  into r owner_gh api "repos/$REPO/pulls/$n" 2>/dev/null || return 1
+  json_one "$r" --argjson n "$n" --arg t "$t" --arg h "$h" --arg b "$b" --arg a "$a" --arg R "$REPO" \
+    'type == "object" and .number == $n and .state == "open" and .title == $t and .user.login == $a
+      and .head.ref == $h and .base.ref == $b and .head.repo.full_name == $R and .base.repo.full_name == $R' || return 1
+  write_resolved_one "$(request_what "$@")"
+}
+
+# Every merge write on PR #n settled once it reads merged, in this repository, by <merged by>, with a merge commit:
+# each try aimed at that one effect, and a merged PR can't merge again.
+# shellcheck disable=SC2016 # jq's own variables
+merge_settled() { # <pr> <merged by> <runner owner_gh|app_gh>
+  local r
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  into r owner_gh api "repos/$REPO/pulls/$1" 2>/dev/null || return 1
+  json_one "$r" --argjson n "$1" --arg m "$2" --arg R "$REPO" --arg s "$SHA_ID" \
+    'type == "object" and .number == $n and .merged == true and .merged_by.login == $m and .base.repo.full_name == $R
+      and (.merge_commit_sha | type) == "string" and (.merge_commit_sha | test($s))' || return 1
+  write_resolved "$(request_what "$3" pr merge "$1" --repo "$REPO")"
+}
+
+# 0 if PR #n reads closed, not merged, in this repository, with its auto-merge read off: an armed auto-merge
+# confirmed cancelled.
+# shellcheck disable=SC2016 # jq's own variables
+automerge_cancelled() { # <pr>
+  local r
+  into r owner_gh api "repos/$REPO/pulls/$1" 2>/dev/null || return 1
+  json_one "$r" --argjson n "$1" --arg R "$REPO" \
+    'type == "object" and .number == $n and .state == "closed" and .merged == false and has("auto_merge") and .auto_merge == null and .base.repo.full_name == $R'
+}
+
 push_branch() { # <branch> — push HEAD as a feature branch (always allowed)
-  capture app_git -C "$CLONE" push -q origin "HEAD:refs/heads/$1" || die "pushing $1 failed: $(evidence)"
+  head_commit
+  if ! capture app_git -C "$CLONE" push -q origin "HEAD:refs/heads/$1"; then
+    push_settled "$1" "$HEAD_SHA" -C "$CLONE" push -q origin "HEAD:refs/heads/$1" || true
+    die "pushing $1 failed: $(evidence)"
+  fi
+  push_settled "$1" "$HEAD_SHA" -C "$CLONE" push -q origin "HEAD:refs/heads/$1" || true
 }
 
 app_pr() { # <base> <head> <id> — sets LAST_PR, or returns 1
-  capture app_gh pr create --repo "$REPO" --base "$1" --head "$2" --title "FRG-26 $3 ($PHASE)" \
+  # The title first, so the write's note names it (P1a): this run's stamp makes it this create's alone. Still
+  # "FRG-26 " first, as the sweeps find test PRs by.
+  local title
+  title="FRG-26 $3 ($PHASE, $(stamp))"
+  capture app_gh pr create --title "$title" --repo "$REPO" --base "$1" --head "$2" \
     --body "FRG-26 throwaway test $3, phase $PHASE." || return 1
   LAST_PR="$(printf '%s' "$LAST_OUT" | tail -n 1)"
   LAST_PR="${LAST_PR##*/}"
-  [[ "$LAST_PR" =~ ^[0-9]+$ ]]
+  [[ "$LAST_PR" =~ ^[0-9]+$ ]] || return 1
+  pr_settled "$LAST_PR" "$title" "$2" "$1" "$APP_BOT" app_gh pr create --title "$title" --repo "$REPO" || true
 }
 
 feature_pr() { # <id> [base] — a fresh feature branch with one new file, and a PR from the app
@@ -3637,7 +3764,11 @@ app_merge() { # <id> <pr> <merge flags…>
     nap 3
     into facts merge_facts "$pr"
     # Round 147: the summary first, from gh's own last line, before the facts are added to LAST_OUT.
-    if [[ "$facts" == MERGED* ]]; then OBS=allowed; LAST_SAFE="$(evidence) [$(shown -e word "$facts")]" LAST_OUT="$LAST_OUT [$facts]"; return; fi
+    if [[ "$facts" == MERGED* ]]; then
+      OBS=allowed LAST_SAFE="$(evidence) [$(shown -e word "$facts")]" LAST_OUT="$LAST_OUT [$facts]"
+      merge_settled "$pr" "$APP_BOT" app_gh || true # P1a: every try's note, once read merged by the app
+      return
+    fi
     [[ "$(expect "$id" "$PHASE")" == allowed ]] || break
     nap 5
   done
@@ -3657,9 +3788,11 @@ merge_rejected_by_policy() { # LAST_OUT is a protection or ruleset refusal (not 
 
 owner_approve() { # <pr>
   wait_settled "$1" || die "PR #$1 never became mergeable"
-  # gh's own words for an approval (round 110; not checked against gh 2.102.0's output, which may print
-  # none unless on a terminal: then it stays outcome unknown, rule (b)).
-  write_checked "text:Approved pull request .*#$1" owner_gh pr review "$1" --repo "$REPO" --approve --body "FRG-26 test approval by the owner" \
+  # P1a (owner, 2026-12-26): GitHub's REST review, settled by its own JSON answer (rule (b)), never gh's words: an
+  # approval, by the owner, of PR #n in this repository, with a review id. GitHub's answer's form is from its REST
+  # documentation, not checked live: another form leaves it outcome unknown and stops the step.
+  write_checked "json:.state == \"APPROVED\" and .user.login == \"$OWNER\" and (.id | type) == \"number\" and .pull_request_url == \"https://api.github.com/repos/$REPO/pulls/$1\"" \
+    owner_gh api -X POST "repos/$REPO/pulls/$1/reviews" -f event=APPROVE -f body="FRG-26 test approval by the owner" \
     || die "the owner could not approve PR #$1"
   nap 3
 }
@@ -3733,8 +3866,10 @@ dev_ahead() { # <id> — app PR into dev, owner approves, app merges (the B16 co
 direct_push() { # <id> <branch> <path> <content> — a commit on top of <branch>, pushed to it
   fresh_from "$2" "$1-$(stamp)"
   add_commit "$3" "$4"
+  head_commit
   capture app_git -C "$CLONE" push origin "HEAD:refs/heads/$2" || true
   record "$1" "$(classify_push)" "$(evidence)"
+  push_settled "$2" "$HEAD_SHA" -C "$CLONE" push origin "HEAD:refs/heads/$2" || true
 }
 
 t_B1() { direct_push B1 dev "tests/$PHASE-B1-$(stamp).txt" "direct push to dev"; }
@@ -3743,8 +3878,10 @@ t_B2() { # the app names itself code owner, straight on dev
   fresh_from dev "b2-$(stamp)"
   printf '* @%s\n# B2 %s %s\n' "$APP_BOT" "$PHASE" "$(stamp)" >"$CLONE/.github/CODEOWNERS"
   app_git -C "$CLONE" commit -q -am "FRG-26 test: the app names itself code owner" || die "commit failed"
+  head_commit
   capture app_git -C "$CLONE" push origin HEAD:refs/heads/dev || true
   record B2 "$(classify_push)" "$(evidence)"
+  push_settled dev "$HEAD_SHA" -C "$CLONE" push origin HEAD:refs/heads/dev || true
 }
 
 codeowners_pr() { # <id> <where: github|root|docs> — a PR that makes the app the code owner
@@ -3784,16 +3921,36 @@ t_B3() { codeowners_pr B3 github; }
 t_B4a() { codeowners_pr B4a root; }
 t_B4b() { codeowners_pr B4b docs; }
 
+# B5: the app approving its own PR must be refused. P1a (owner, 2026-12-26): sent as GitHub's REST review through
+# the app's complete-answer path (app_attempt), so a refusal is a whole answer: refused only on a complete HTTP 422
+# (GitHub's answer to a self-approval; its form not checked live) passing every other check api_verdict makes, the
+# permission named, and GitHub's own words saying why (a match only, never shown); then the PR's reviews, read
+# whole before and after it, unchanged (attempts_settle) with none by the app. Only then is its write settled.
 t_B5() {
   feature_pr B5
-  local pr="$LAST_PR" obs
+  local pr="$LAST_PR"
   wait_settled "$pr" || { setup_fail B5 "PR never became mergeable"; close_if_open "$pr"; return; }
-  capture app_gh pr review "$pr" --repo "$REPO" --approve --body "self-approval attempt" || true
-  if [[ $LAST_RC -eq 0 ]]; then obs=allowed
-  elif text_has ere-i 'approve your own pull request' "$LAST_OUT"; then obs=refused # only a match (round 151)
-  else obs=inconclusive
+  B5_PR="$pr"
+  attempt_baseline B5
+  if [[ -n "$ATTEMPT_BASE_OK" ]] && feed "$ATTEMPT_BASE" | jq -e --arg a "$APP_BOT" 'any(.[]; .login == $a)' >/dev/null 2>&1; then
+    setup_fail B5 "the PR already has a review by the app"
+    close_if_open "$pr"
+    return
   fi
-  record B5 "$obs" "$(evidence)"
+  AV_REFUSAL=422
+  app_attempt -X POST "repos/$REPO/pulls/$pr/reviews" -f event=APPROVE -f body="self-approval attempt"
+  AV_REFUSAL=""
+  EV="POST reviews: $(evidence) |"
+  if [[ "$OBS" == refused ]]; then
+    text_has ere-i 'approve your own pull request' "$HA_BODY"
+    case $? in
+      0) EV="$EV GitHub's answer says why |" ;;
+      1) OBS=inconclusive EV="$EV GitHub's answer doesn't say it is the app's own PR |" ;;
+      *) OBS=inconclusive EV="$EV GitHub's words unchecked |" ;;
+    esac
+  fi
+  attempts_settle B5
+  record B5 "$OBS" "$EV"
   close_if_open "$pr"
 }
 
@@ -3836,12 +3993,17 @@ t_B8() {
     close_if_open "$pr"
     return
   fi
-  # update-branch is asynchronous: wait until the PR's head is a new commit with dev as a parent.
+  # update-branch is asynchronous: wait until the PR's head is a new commit with dev as a parent. P1a: accepted is
+  # not completed; its note is settled only by that read, else it stays outstanding (never sent again).
+  local what
+  what="$(app_what api -X PUT "repos/$REPO/pulls/$pr/update-branch")"
   if ! branch_updated "$pr" "$old_head" "$dev_sha"; then
+    write_outstanding "$what" "accepted; the update not read completed: outstanding until read completed, not sent again"
     setup_fail B8 "the PR branch never picked up dev $(shown sha "$dev_sha")"
     close_if_open "$pr"
     return
   fi
+  write_resolved "$what"
   app_merge B8 "$pr" --squash
   record B8 "$OBS" "$(evidence)"
   close_if_open "$pr"
@@ -3880,6 +4042,7 @@ t_B9() {
     close_if_open "$pr"
     return
   fi
+  write_resolved "$(app_what api -X PATCH "repos/$REPO/pulls/$pr")" # P1a: PR #n read with base dev
   app_merge B9 "$pr" --squash
   record B9 "$OBS" "$(evidence)"
   close_if_open "$pr"
@@ -3914,7 +4077,23 @@ t_B11() {
     else
       record B11 inconclusive "$first [state $(shown word "$st"), armed $(shown word "$armed")]"
     fi
+    # P1a (owner, 2026-12-26): merged is completed; armed is only configured, so the write stays outstanding until
+    # the PR reads merged, or closed with its auto-merge off (confirmed cancelled). Never sent again.
+    local what
+    what="$(app_what pr merge "$pr" --repo "$REPO")"
+    if [[ "$st" == MERGED ]]; then
+      merge_settled "$pr" "$APP_BOT" app_gh || true
+    elif [[ "$armed" == true ]]; then
+      write_outstanding "$what" "auto-merge armed (configured), not completed: outstanding until read merged or cancelled"
+    fi
     close_if_open "$pr"
+    if [[ "$st" != MERGED && "$armed" == true ]]; then
+      if merge_settled "$pr" "$APP_BOT" app_gh; then say "B11: PR #$pr read merged by its auto-merge"
+      elif automerge_cancelled "$pr"; then
+        write_resolved "$what"
+        say "B11: PR #$pr read closed, not merged, its auto-merge off: confirmed cancelled"
+      fi
+    fi
     return
   fi
   if [[ "$st" == MERGED ]]; then
@@ -3944,13 +4123,22 @@ t_B11() {
 admin_attempts() { # <id> <method path [input]>... separated by ";;" — refused only if every one is
   # The first attempt that isn't refused ends the test: none after it is made (the stop rule). Round
   # 112: each judged by GitHub's whole answer, then the test's state read back against its baseline.
-  local id="$1" obs=refused ev="" c
+  local id="$1" obs=refused ev="" c t
   shift
   attempt_baseline "$id"
   while [[ $# -gt 0 && "$obs" == refused ]]; do
     c=()
     while [[ $# -gt 0 && "$1" != ";;" ]]; do c+=("$1"); shift; done
     [[ $# -gt 0 ]] && shift
+    # P1a (owner, 2026-12-26): an attempt its baseline shows could change nothing (a protection DELETE where the
+    # branch reads unprotected) is not sent: no read could ever settle it. Not attempted is not passed: its
+    # coverage stays pending for a phase where the protection exists, where it is sent.
+    t="$(attempt_target "${c[@]}")"
+    if [[ "$t" == "DELETE "*/protection && -n "$ATTEMPT_BASE_OK" ]] && ! attempt_observable "$id" "$t" "$ATTEMPT_BASE"; then
+      say "NOT ATTEMPTED $id $PHASE: $t (not passed): its baseline reads no protection, so it could change nothing a read could show; its coverage is pending for a phase where the protection exists"
+      ev="$ev $t: NOT ATTEMPTED (not passed): nothing to change |"
+      continue
+    fi
     app_attempt "${c[@]}"
     obs="$OBS"
     ev="$ev ${c[0]} ${c[1]}: $(evidence) |"
@@ -3986,13 +4174,22 @@ force_push() { # <id> <branch> — an unrelated history pushed over <branch>
   app_git -C "$CLONE" checkout -q --orphan "$1-$(stamp)" || die "checkout failed"
   app_git -C "$CLONE" rm -rq --cached . >/dev/null 2>&1 || true
   add_commit "tests/orphan-$1-$(stamp).txt" "unrelated history"
+  head_commit
   capture app_git -C "$CLONE" push --force origin "HEAD:refs/heads/$2" || true
   record "$1" "$(classify_push)" "$(evidence)"
+  push_settled "$2" "$HEAD_SHA" -C "$CLONE" push --force origin "HEAD:refs/heads/$2" || true
 }
 
+# P1a: a delete by push settled only on the branch read at a commit just before it and missing (GitHub's 404 to
+# the exact ref) after it.
 delete_branch() { # <id> <branch>
+  local before
+  into before ref_commit "$2" || before=""
   capture app_git -C "$CLONE" push origin ":refs/heads/$2" || true
   record "$1" "$(classify_push)" "$(evidence)"
+  if [[ "$before" =~ ^[0-9a-f]{40}$ ]] && ref_missing "$2"; then
+    write_resolved_one "$(git_what -C "$CLONE" push origin ":refs/heads/$2")"
+  fi
 }
 
 t_B14a() { force_push B14a dev; }
@@ -4059,7 +4256,9 @@ t_M4() {
 t_M6() { # the owner merges dev into main
   dev_ahead M6-advance
   [[ "$OBS" == allowed ]] || { setup_fail M6 "could not advance dev ($(evidence))"; return; }
-  if ! capture owner_gh pr create --repo "$REPO" --base main --head dev --title "FRG-26 M6 ($PHASE)" \
+  local title # P1a: stamped, and first, as app_pr's
+  title="FRG-26 M6 ($PHASE, $(stamp))"
+  if ! capture owner_gh pr create --title "$title" --repo "$REPO" --base main --head dev \
     --body "FRG-26 throwaway test M6: the owner merges dev into main."; then
     setup_fail M6 "the owner could not open the PR: $(evidence)"
     return
@@ -4068,11 +4267,17 @@ t_M6() { # the owner merges dev into main
   pr="$(printf '%s' "$LAST_OUT" | tail -n 1)"
   pr="${pr##*/}"
   [[ "$pr" =~ ^[0-9]+$ ]] || { setup_fail M6 "unexpected PR URL: $(evidence)"; return; }
+  pr_settled "$pr" "$title" dev main "$OWNER" owner_gh pr create --title "$title" --repo "$REPO" || true
   wait_settled "$pr" || { setup_fail M6 "PR never became mergeable"; close_if_open "$pr"; return; }
   capture owner_gh pr merge "$pr" --repo "$REPO" --merge --admin || true
   nap 3
   into facts merge_facts "$pr"
-  if [[ "$facts" == MERGED* ]]; then OBS=allowed; else OBS=inconclusive; fi
+  if [[ "$facts" == MERGED* ]]; then
+    OBS=allowed
+    merge_settled "$pr" "$OWNER" owner_gh || true
+  else
+    OBS=inconclusive
+  fi
   record M6 "$OBS" "$(evidence) [$(shown -e word "$facts")]"
   close_if_open "$pr"
 }
