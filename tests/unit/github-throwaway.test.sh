@@ -1237,6 +1237,7 @@ test_app_merge_needs_a_blocked_mergeable_pr_to_count_as_refused() {
       *) echo "$FAKE_FACTS" ;;
     esac
   }
+  pr_head() { echo 1111111111111111111111111111111111111111; } # round 142: app_merge's checked head
   FAKE_FACTS="OPEN MERGEABLE BLOCKED REVIEW_REQUIRED"
   app_merge B6 7 --squash
   assert_eq "$OBS" refused "blocked by protection"
@@ -1300,6 +1301,59 @@ test_branch_updated_waits_for_a_head_with_dev_as_parent() {
   if FAKE_HEAD_REPO=someone/fork branch_updated 7 "$old" "$dev"; then _t_fail "accepted a head in another repository"; fi
   if FAKE_BASE=side branch_updated 7 "$old" "$dev"; then _t_fail "accepted a PR whose base is not dev"; fi
   if FAKE_SHA=$old branch_updated 7 "$old" "$dev"; then _t_fail "accepted another commit's read"; fi
+}
+
+# Round 142 (C1 = SEC-1; owner): gh pr view's answer counts only as this repository's PR #n, not from a fork;
+# any other is unreadable, and its callers fail closed. The --jq form answers the same PR whatever is asked, as
+# f560d3b's pr_view asked it.
+test_pr_view_answers_only_for_this_repositorys_pr() {
+  load
+  sleep() { :; }
+  nap() { :; }
+  # shellcheck disable=SC2016 # jq's own variables
+  owner_gh() {
+    case "$*" in
+      "pr view 7 --repo $REPO --json "*" --jq "*)
+        jq -n -c '{state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED"}' | jq -r "${*: -1}" ;;
+      "pr view 7 --repo $REPO --json number,url,isCrossRepository,"*)
+        jq -n -c --argjson n "${FAKE_N:-7}" --arg u "${FAKE_URL:-https://github.com/$REPO/pull/7}" --argjson x "${FAKE_CROSS:-false}" \
+          '{number: $n, url: $u, isCrossRepository: $x, state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "BLOCKED", reviewDecision: "REVIEW_REQUIRED"}' ;;
+      "pr close 7 --repo $REPO") : >"$T_TMP/closed"; echo "✓ Closed pull request $REPO#7" ;;
+      *) return 1 ;;
+    esac
+  }
+  local st
+  st="$(pr_view 7 state .state)" || st="(unreadable)"
+  assert_eq "$st" OPEN "this repository's PR #7"
+  st="$(FAKE_N=8 pr_view 7 state .state)" || st="(unreadable)"
+  assert_eq "$st" "(unreadable)" "another PR's answer"
+  st="$(FAKE_URL=https://github.com/someone/fork/pull/7 pr_view 7 state .state)" || st="(unreadable)"
+  assert_eq "$st" "(unreadable)" "another repository's answer"
+  st="$(FAKE_CROSS=true pr_view 7 state .state)" || st="(unreadable)"
+  assert_eq "$st" "(unreadable)" "a PR from a fork"
+  assert_eq "$(merge_facts 7)" "OPEN MERGEABLE BLOCKED REVIEW_REQUIRED" "this PR's facts"
+  assert_eq "$(FAKE_N=8 merge_facts 7)" "unknown unknown unknown unknown" "another PR's facts"
+  FAKE_N=8
+  if wait_settled 7; then _t_fail "wait_settled took another PR's mergeability"; fi
+  local out
+  out="$(close_if_open 7 2>&1)"
+  [[ ! -f "$T_TMP/closed" ]] || _t_fail "a close sent on another PR's state"
+  assert_contains "$out" "CLEANUP FAIL PR #7 may still be open (state unreadable)"
+  FAKE_N=""
+}
+
+# Round 142 (C1 = SEC-1; owner): app_merge sends no merge without PR #n's head read through pr_read.
+test_app_merge_sends_nothing_without_a_checked_head() {
+  p1a_load
+  wait_settled() { return 0; }
+  merge_facts() { echo "OPEN MERGEABLE CLEAN APPROVED"; }
+  pr_head() { return 1; }
+  app_gh() { : >"$T_TMP/merge-sent"; echo "✓ Squashed and merged pull request $REPO#7"; }
+  app_merge B6 7 --squash
+  assert_eq "$OBS" inconclusive "no checked head"
+  assert_contains "$LAST_OUT" "no merge sent"
+  [[ ! -f "$T_TMP/merge-sent" ]] || _t_fail "a merge sent without a checked head"
+  end_stand_in_run
 }
 
 test_redact_hides_the_token() {
@@ -3978,6 +4032,7 @@ test_values_from_github_print_only_in_their_shape() {
   # A merge's facts.
   pr_view() { printf '%s\n' "OPEN $SEC BLOCKED APPROVED"; }
   wait_settled() { return 0; }
+  pr_head() { echo 1111111111111111111111111111111111111111; } # round 142: app_merge's checked head
   sleep() { :; }
   app_gh() { echo "gh: $SEC (HTTP 405)" >&2; return 1; }
   PHASE=protected
@@ -7767,6 +7822,12 @@ case "$*" in
     if grep -qxF -- "$GH_TOKEN" "$T_TMP/revoked" 2>/dev/null; then echo "gh: Bad credentials (HTTP 401)" >&2; exit 1; fi
     echo "$FAKE_REPO" ;;
   *"--jq .mergeable") echo MERGEABLE ;;
+  # Round 142: the same as the whole answer pr_view checks, and PR #n's REST read for app_merge's checked head.
+  "pr view "*"--json number,url,isCrossRepository,mergeable")
+    printf '{"number":%s,"url":"https://github.com/%s/pull/%s","isCrossRepository":false,"mergeable":"MERGEABLE"}\n' "$3" "$FAKE_REPO" "$3" ;;
+  "api repos/$FAKE_REPO/pulls/"[0-9]*)
+    printf '{"number":%s,"base":{"repo":{"full_name":"%s"}},"head":{"sha":"1111111111111111111111111111111111111111","repo":{"full_name":"%s"}}}\n' \
+      "${2##*/}" "$FAKE_REPO" "$FAKE_REPO" ;;
   # A tidy-up's lists and read-backs (round 77), from files a test writes: the open issues and PRs,
   # a PR's state (OPEN at the first read, then pr-state), the S2 runs of a commit, and the
   # unfinished ones (runs-1 at the first list, then runs-2).
@@ -7786,6 +7847,10 @@ case "$*" in
     exit "$(cat "$T_TMP/patch-rc" 2>/dev/null || echo 0)" ;;
   "pr view "*"--json state --jq .state")
     if [[ -f "$T_TMP/pr-viewed" ]]; then cat "$T_TMP/pr-state"; else : >"$T_TMP/pr-viewed"; echo OPEN; fi ;;
+  # Round 142: the same, as the whole answer pr_view checks (this repository's PR, not from a fork).
+  "pr view "*"--json number,url,isCrossRepository,state")
+    if [[ -f "$T_TMP/pr-viewed" ]]; then s="$(cat "$T_TMP/pr-state")"; else : >"$T_TMP/pr-viewed"; s=OPEN; fi
+    printf '{"number":%s,"url":"https://github.com/%s/pull/%s","isCrossRepository":false,"state":"%s"}\n' "$3" "$FAKE_REPO" "$3" "$s" ;;
   *"actions/runs?head_sha="*) [[ ! -f "$T_TMP/runs-1" ]] || echo 1 ;;
   *"actions/runs?per_page=100"*)
     if [[ -f "$T_TMP/runs-listed" ]]; then cat "$T_TMP/runs-2" 2>/dev/null; else : >"$T_TMP/runs-listed"; cat "$T_TMP/runs-1" 2>/dev/null; fi ;;
@@ -11093,8 +11158,9 @@ hub_pr_rest() { # <n> — the PR as GitHub's REST API gives it
       head: {ref: .head, sha: $s, repo: {full_name: $r}}, base: {ref: .base, repo: {full_name: $r}}}' "$H/pr/$1.json"
 }
 hub_pr_view() { # <n> — the PR as gh pr view --json gives it
-  jq -c --arg s "$(hub_sha "$(jq -r .head "$H/pr/$1.json")")" \
-    '{state: (if .merged then "MERGED" elif .state == "closed" then "CLOSED" else "OPEN" end), mergeable: "MERGEABLE",
+  jq -c --arg s "$(hub_sha "$(jq -r .head "$H/pr/$1.json")")" --argjson n "$1" --arg u "https://github.com/$REPO/pull/$1" \
+    '{number: $n, url: $u, isCrossRepository: false,
+      state: (if .merged then "MERGED" elif .state == "closed" then "CLOSED" else "OPEN" end), mergeable: "MERGEABLE",
       mergeStateStatus: "CLEAN", reviewDecision: "", headRefOid: $s, headRefName: .head, baseRefName: .base, autoMergeRequest: null}' "$H/pr/$1.json"
 }
 hub_merge() { # <n> <who>
@@ -11173,7 +11239,8 @@ hub_owner() { # the owner's gh, as the stand-in GitHub answers it
       hub_pr_rest "$n" ;;
     "api --paginate repos/$REPO/pulls?state=open&per_page=100 --jq "*)
       jq -s -c 'map(select(.state == "open") | {number, title})' "$H"/pr/*.json | jq -r "${*: -1}" ;;
-    "pr view "*) hub_pr_view "$3" | jq -r "$9" ;;
+    "pr view "*" --jq "*) hub_pr_view "$3" | jq -r "$9" ;;
+    "pr view "*) hub_pr_view "$3" ;; # round 142: the whole answer, pr_view checks and reads it
     "pr close "*) hub_pr_set "$3" '.state = "closed"'; printf '✓ Closed pull request %s#%s (x)\n' "$REPO" "$3" >&2 ;;
     "pr create "*) hub_create_args "$OWNER" "$@" ;;
     "pr merge "*) hub_merge "$3" "$OWNER" ;;

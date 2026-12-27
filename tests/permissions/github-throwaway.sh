@@ -3754,8 +3754,17 @@ feature_pr() { # <id> [base] — a fresh feature branch with one new file, and a
   app_pr "${2:-dev}" "$BR" "$1" || die "creating the PR for $1 failed: $(evidence)"
 }
 
+# Round 142 (C1 = SEC-1; owner): every gh pr view answer counts only once it reads as this repository's PR #n, not
+# from a fork (number, url, isCrossRepository); then <jq> reads the asked fields from it. Any other answer is
+# unreadable, and each caller fails closed on that. A match shows the PR read so, never that nothing else changed it.
+# shellcheck disable=SC2016 # jq's own variables
 pr_view() { # <pr> <fields> <jq>
-  with_timeout "$(call_secs)" owner_gh pr view "$1" --repo "$REPO" --json "$2" --jq "$3" 2>/dev/null
+  local raw
+  [[ "$1" =~ ^[0-9]+$ ]] || return 1
+  into raw with_timeout "$(call_secs)" owner_gh pr view "$1" --repo "$REPO" --json "number,url,isCrossRepository,$2" 2>/dev/null || return 1
+  json_one "$raw" --argjson n "$1" --arg u "https://github.com/$REPO/pull/$1" \
+    'type == "object" and .number == $n and .url == $u and .isCrossRepository == false' || return 1
+  feed "$raw" | jq -r "$3"
 }
 
 wait_settled() { # <pr> — GitHub computes mergeability in the background; 1 if it never settles
@@ -3786,7 +3795,12 @@ app_merge() { # <id> <pr> <merge flags…>
       OBS=inconclusive LAST_OUT="mergeability never settled [$facts]" LAST_SAFE="mergeability never settled [$(shown -e word "$facts")]"
       return
     fi
-    into head pr_head "$pr" || head="" # round 139 (C2 = SEC-2): the head this try is sent for, to bind
+    # Round 139 (C2 = SEC-2): the head this try is sent for, to bind. Round 142 (C1 = SEC-1; owner): without it
+    # read through pr_read, no merge is sent.
+    if ! into head pr_head "$pr"; then
+      OBS=inconclusive LAST_OUT="PR #$pr's head not read checked: no merge sent" LAST_SAFE="PR #$pr's head not read checked: no merge sent"
+      return
+    fi
     capture app_gh pr merge "$pr" --repo "$REPO" "$@" || true
     nap 3
     into facts merge_facts "$pr"
@@ -4020,7 +4034,8 @@ t_B8() {
     close_if_open "$pr"
     return
   fi
-  # update-branch is asynchronous: wait until the PR's head is a new commit with dev as a parent. P1a: accepted is
+  # update-branch is asynchronous: wait until the PR's head is a new commit with the old head and dev as parents
+  # (round 141). P1a: accepted is
   # not completed; its note is settled only by that read, else it stays outstanding (never sent again).
   local what
   what="$(app_what api -X PUT "repos/$REPO/pulls/$pr/update-branch")"
