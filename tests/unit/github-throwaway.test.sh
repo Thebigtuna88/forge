@@ -618,6 +618,13 @@ test_b9_reaims_through_the_rest_api() {
   app_merge() { OBS=allowed; LAST_OUT=merged; }
   app_gh() { printf '%s\n' "$*" >>"$T_TMP/app-gh.log"; }
   pr_view() { echo "$FAKE_BASE"; }
+  # Round 141 (SEC-2): B9 reads PR #7 through pr_read (REST), its base $FAKE_BASE, one head before and after.
+  # shellcheck disable=SC2016 # jq's own variables
+  owner_gh() {
+    [[ "$*" == "api repos/$REPO/pulls/7" ]] || return 1
+    jq -n -c --arg r "$REPO" --arg b "$FAKE_BASE" \
+      '{number: 7, head: {sha: "1111111111111111111111111111111111111111", repo: {full_name: $r}}, base: {ref: $b, repo: {full_name: $r}}}'
+  }
   local out
   FAKE_BASE=dev
   out="$(t_B9; echo "fails=$FAILS")"
@@ -1285,6 +1292,10 @@ test_branch_updated_waits_for_a_head_with_dev_as_parent() {
   if branch_updated 7 "$old" "$dev"; then _t_fail "accepted a new head without dev as a parent"; fi
   FAKE_HEAD=$new FAKE_PARENTS="$old $dev"
   branch_updated 7 "$old" "$dev" || _t_fail "a head merging dev was not accepted"
+  # Round 141 (C1 = SEC-1): an update-branch merge has both: a new head on dev without the old head is another commit.
+  FAKE_PARENTS="5555555555555555555555555555555555555555 $dev"
+  if branch_updated 7 "$old" "$dev"; then _t_fail "accepted a head without the old head as a parent"; fi
+  FAKE_PARENTS="$old $dev"
   if FAKE_N=8 branch_updated 7 "$old" "$dev"; then _t_fail "accepted another PR's read"; fi
   if FAKE_HEAD_REPO=someone/fork branch_updated 7 "$old" "$dev"; then _t_fail "accepted a head in another repository"; fi
   if FAKE_BASE=side branch_updated 7 "$old" "$dev"; then _t_fail "accepted a PR whose base is not dev"; fi
@@ -10934,16 +10945,16 @@ test_p1a_b8_and_b9_settle_on_their_effect_read_back() {
   owner_approve() { :; }
   dev_ahead() { OBS=allowed; }
   close_if_open() { :; }
-  app_merge() { OBS=allowed LAST_OUT=merged LAST_SAFE=merged; }
+  app_merge() { : >"$T_TMP/merged"; OBS=allowed LAST_OUT=merged LAST_SAFE=merged; }
   app_gh() { : >"$T_TMP/patched"; echo '{"message":"Updating pull request branch."}'; }
   pr_view() { case "$2" in headRefOid) echo "$P1A_OTHER" ;; baseRefName) echo "${BASE:-dev}" ;; esac; }
-  owner_gh() { # PR #7's REST read: base ${BASE:-dev}; its head $P1A_SHA, or after the PATCH ${MOVED_HEAD:-$P1A_SHA}
+  owner_gh() { # PR #7's REST read: base ${REST_BASE:-${BASE:-dev}}; its head $P1A_SHA, or after the PATCH ${MOVED_HEAD:-$P1A_SHA}
     local s=$P1A_SHA
     [[ ! -f "$T_TMP/patched" ]] || s="${MOVED_HEAD:-$P1A_SHA}"
     case "$*" in
       "api repos/$REPO/branches/dev --jq .commit.sha") echo "$P1A_SHA" ;;
       "api repos/$REPO/pulls/7")
-        jq -n -c --arg r "$REPO" --arg hr "${HEAD_REPO:-$REPO}" --arg s "$s" --arg b "${BASE:-dev}" \
+        jq -n -c --arg r "$REPO" --arg hr "${HEAD_REPO:-$REPO}" --arg s "$s" --arg b "${REST_BASE:-${BASE:-dev}}" \
           '{number: 7, state: "open", head: {ref: "frg26/open/B9-p1a", sha: $s, repo: {full_name: $hr}}, base: {ref: $b, repo: {full_name: $r}}}' ;;
       *) return 1 ;;
     esac
@@ -10977,11 +10988,26 @@ test_p1a_b8_and_b9_settle_on_their_effect_read_back() {
   assert_contains "$out" "re-aimed PR's base reads '[other]', not dev"
   BASE=side
   # Round 139 (C2 = SEC-2): base dev, but PR #7's head another commit than before the PATCH: still unknown.
+  # Round 141 (SEC-2; owner): and B9 goes no further: setup-failed, no merge sent.
   BASE="" MOVED_HEAD=$P1A_OTHER
-  rm -f "$T_TMP/patched"
+  rm -f "$T_TMP/patched" "$T_TMP/merged"
   out="$(t_B9; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
-  assert_contains "$out" "RESULT B9 open PASS"
+  assert_contains "$out" "RESULT B9 open FAIL expected=allowed observed=setup-failed" "another head commit"
   assert_contains "$out" "app gh api PATCH repos/$REPO/pulls/7 (" "another head commit: still unknown"
+  [[ ! -f "$T_TMP/merged" ]] || _t_fail "the merge sent with the re-aim not read at its head"
+  # Round 141 (SEC-2): gh pr view saying dev decides nothing: the REST read says side, so no merge either.
+  MOVED_HEAD="" REST_BASE=side
+  rm -f "$T_TMP/patched" "$T_TMP/merged"
+  out="$(t_B9; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B9 open FAIL expected=allowed observed=setup-failed" "the REST base side"
+  assert_contains "$out" "re-aimed PR's base reads 'side', not dev"
+  assert_contains "$out" "app gh api PATCH repos/$REPO/pulls/7 (" "the REST base side: still unknown"
+  [[ ! -f "$T_TMP/merged" ]] || _t_fail "the merge sent on gh pr view's base alone"
+  REST_BASE=""
+  rm -f "$T_TMP/patched" "$T_TMP/merged"
+  out="$(t_B9; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B9 open PASS" "the re-aim read at its head, base dev"
+  [[ -f "$T_TMP/merged" ]] || _t_fail "the merge not sent after a settled re-aim"
   end_stand_in_run
 }
 

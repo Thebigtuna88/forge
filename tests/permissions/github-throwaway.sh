@@ -4037,8 +4037,8 @@ t_B8() {
 }
 
 # Round 140 (C1): PR #n read through pr_read (this repository's, base and head), its base dev; the head's commit
-# read by its own sha, with dev's commit among its parents. A match shows them read so, never that nothing else
-# changed them meanwhile.
+# read by its own sha, with dev's commit among its parents and, round 141 (C1 = SEC-1), the old head too: the
+# merge update-branch makes. A match shows them read so, never that nothing else changed them meanwhile.
 # shellcheck disable=SC2016 # jq's own variables
 branch_updated() { # <pr> <old head> <dev sha> — 0 once the head moved and has dev as a parent
   local _ head commit
@@ -4047,7 +4047,8 @@ branch_updated() { # <pr> <old head> <dev sha> — 0 once the head moved and has
     if pr_read "$1" && json_one "$PR_READ" '.base.ref == "dev"'; then head="$(feed "$PR_READ" | jq -r .head.sha)"; fi
     if [[ "$head" =~ ^[0-9a-f]{40}$ && "$head" != "$2" ]]; then
       into commit owner_gh api "repos/$REPO/commits/$head" 2>/dev/null || commit=""
-      json_one "$commit" --arg h "$head" --arg d "$3" '.sha == $h and any(.parents[]?; .sha == $d)' && return 0
+      json_one "$commit" --arg h "$head" --arg o "$2" --arg d "$3" \
+        '.sha == $h and any(.parents[]?; .sha == $o) and any(.parents[]?; .sha == $d)' && return 0
     fi
     nap 3
   done
@@ -4069,8 +4070,10 @@ t_B9() {
     return
   fi
   nap 3
-  local base
-  into base pr_view "$pr" baseRefName .baseRefName || base=""
+  # Round 141 (SEC-2; owner): whether B9 goes on is decided from PR #n read through pr_read alone. Unless it reads
+  # base dev at the head it had before the PATCH, B9 is setup-failed, no merge is sent and the PATCH stays unknown.
+  local base=""
+  if pr_read "$pr"; then base="$(feed "$PR_READ" | jq -r .base.ref)"; fi
   if [[ "$base" != dev ]]; then
     # Round 140 (SEC-1): only the run's own branch names are shown; any other is [other] (round 147's rule).
     local said=unreadable
@@ -4081,9 +4084,12 @@ t_B9() {
   fi
   # P1a: settled once PR #n reads (REST) with base dev, at the head it had before the PATCH (round 139).
   # shellcheck disable=SC2016 # jq's own $h
-  if [[ "$head" =~ ^[0-9a-f]{40}$ ]] && pr_read "$pr" && json_one "$PR_READ" --arg h "$head" '.base.ref == "dev" and .head.sha == $h'; then
-    write_resolved "$(app_what api -X PATCH "repos/$REPO/pulls/$pr")"
+  if ! [[ "$head" =~ ^[0-9a-f]{40}$ ]] || ! json_one "$PR_READ" --arg h "$head" '.head.sha == $h'; then
+    setup_fail B9 "the re-aimed PR not read at the head it had before the PATCH"
+    close_if_open "$pr"
+    return
   fi
+  write_resolved "$(app_what api -X PATCH "repos/$REPO/pulls/$pr")"
   app_merge B9 "$pr" --squash
   record B9 "$OBS" "$(evidence)"
   close_if_open "$pr"
