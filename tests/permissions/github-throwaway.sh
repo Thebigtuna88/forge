@@ -4040,7 +4040,7 @@ t_B8() {
 # read by its own sha, with dev's commit among its parents and, round 141 (C1 = SEC-1), the old head too: the
 # merge update-branch makes. A match shows them read so, never that nothing else changed them meanwhile.
 # shellcheck disable=SC2016 # jq's own variables
-branch_updated() { # <pr> <old head> <dev sha> — 0 once the head moved and has dev as a parent
+branch_updated() { # <pr> <old head> <dev sha> — 0 once the head moved and has the old head and dev as parents
   local _ head commit
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
     head=""
