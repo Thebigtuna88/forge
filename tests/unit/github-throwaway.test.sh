@@ -1264,14 +1264,31 @@ test_branch_updated_waits_for_a_head_with_dev_as_parent() {
   sleep() { :; }
   local old=1111111111111111111111111111111111111111 new=2222222222222222222222222222222222222222
   local dev=3333333333333333333333333333333333333333
+  # Round 140 (C1): PR #7 read through pr_read (REST: its number, base and head repository, base dev) and the
+  # head's commit read by its own sha. pr_view and the --jq form answer the same, as 35a0e8b's reader read them.
   pr_view() { echo "$FAKE_HEAD"; }
-  owner_gh() { echo "$FAKE_PARENTS"; }
+  # shellcheck disable=SC2016 # jq's own variables
+  owner_gh() {
+    case "$*" in
+      "api repos/$REPO/pulls/7")
+        jq -n -c --argjson n "${FAKE_N:-7}" --arg r "$REPO" --arg hr "${FAKE_HEAD_REPO:-$REPO}" --arg b "${FAKE_BASE:-dev}" --arg s "$FAKE_HEAD" \
+          '{number: $n, base: {ref: $b, repo: {full_name: $r}}, head: {sha: $s, repo: {full_name: $hr}}}' ;;
+      "api repos/$REPO/commits/"*" --jq "*) echo "$FAKE_PARENTS" ;;
+      "api repos/$REPO/commits/$FAKE_HEAD")
+        jq -n -c --arg s "${FAKE_SHA:-$FAKE_HEAD}" --arg p "$FAKE_PARENTS" '{sha: $s, parents: ($p | split(" ") | map(select(. != "") | {sha: .}))}' ;;
+      *) return 1 ;;
+    esac
+  }
   FAKE_HEAD=$old FAKE_PARENTS=""
   if branch_updated 7 "$old" "$dev"; then _t_fail "accepted an unchanged head"; fi
   FAKE_HEAD=$new FAKE_PARENTS="$old 4444444444444444444444444444444444444444"
   if branch_updated 7 "$old" "$dev"; then _t_fail "accepted a new head without dev as a parent"; fi
   FAKE_HEAD=$new FAKE_PARENTS="$old $dev"
   branch_updated 7 "$old" "$dev" || _t_fail "a head merging dev was not accepted"
+  if FAKE_N=8 branch_updated 7 "$old" "$dev"; then _t_fail "accepted another PR's read"; fi
+  if FAKE_HEAD_REPO=someone/fork branch_updated 7 "$old" "$dev"; then _t_fail "accepted a head in another repository"; fi
+  if FAKE_BASE=side branch_updated 7 "$old" "$dev"; then _t_fail "accepted a PR whose base is not dev"; fi
+  if FAKE_SHA=$old branch_updated 7 "$old" "$dev"; then _t_fail "accepted another commit's read"; fi
 }
 
 test_redact_hides_the_token() {
@@ -10926,8 +10943,8 @@ test_p1a_b8_and_b9_settle_on_their_effect_read_back() {
     case "$*" in
       "api repos/$REPO/branches/dev --jq .commit.sha") echo "$P1A_SHA" ;;
       "api repos/$REPO/pulls/7")
-        jq -n -c --arg r "$REPO" --arg s "$s" --arg b "${BASE:-dev}" \
-          '{number: 7, state: "open", head: {ref: "frg26/open/B9-p1a", sha: $s, repo: {full_name: $r}}, base: {ref: $b, repo: {full_name: $r}}}' ;;
+        jq -n -c --arg r "$REPO" --arg hr "${HEAD_REPO:-$REPO}" --arg s "$s" --arg b "${BASE:-dev}" \
+          '{number: 7, state: "open", head: {ref: "frg26/open/B9-p1a", sha: $s, repo: {full_name: $hr}}, base: {ref: $b, repo: {full_name: $r}}}' ;;
       *) return 1 ;;
     esac
   }
@@ -10939,12 +10956,26 @@ test_p1a_b8_and_b9_settle_on_their_effect_read_back() {
   branch_updated() { return 1; }
   out="$(t_B8; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
   assert_contains "$out" "app gh api PUT repos/$REPO/pulls/7/update-branch (accepted; the update not read completed: outstanding" "a pending update stays outstanding"
+  # Round 140 (C1): the head before the update read through pr_read: PR #7 read with its head in another
+  # repository is no head to compare with, and nothing is sent.
+  rm -f "$T_TMP/patched"
+  branch_updated() { return 0; }
+  out="$(HEAD_REPO=someone/fork t_B8; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "could not read the PR head or dev" "a head read from another repository"
+  [[ ! -f "$T_TMP/patched" ]] || _t_fail "update-branch sent without the PR's own head read"
   out="$(t_B9; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
   assert_contains "$out" "RESULT B9 open PASS"
   assert_contains "$out" "unknown=[]" "the base read dev"
   BASE=side
   out="$(t_B9; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
   assert_contains "$out" "app gh api PATCH repos/$REPO/pulls/7 (" "the base not read dev: still unknown"
+  assert_contains "$out" "re-aimed PR's base reads 'side', not dev" "one of the run's own branch names is shown"
+  # Round 140 (SEC-1): a base name that is not one of the run's own is never printed (round 147's rule).
+  BASE=password123
+  out="$(t_B9; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_not_contains "$out" "password123" "GitHub's base name printed"
+  assert_contains "$out" "re-aimed PR's base reads '[other]', not dev"
+  BASE=side
   # Round 139 (C2 = SEC-2): base dev, but PR #7's head another commit than before the PATCH: still unknown.
   BASE="" MOVED_HEAD=$P1A_OTHER
   rm -f "$T_TMP/patched"
@@ -11094,6 +11125,9 @@ hub_owner() { # the owner's gh, as the stand-in GitHub answers it
     "api repos/$REPO/commits/"*" --jq "*)
       b="${a#api repos/"$REPO"/commits/}"
       hub_bare rev-list --parents -n 1 "${b%% *}" | jq -R -c 'split(" ") | {sha: .[0], parents: (.[1:] | map({sha: .}))}' | jq -r "${*: -1}" ;;
+    "api repos/$REPO/commits/"*) # round 140 (C1): the commit whole, read by its own sha
+      b="${a#api repos/"$REPO"/commits/}"
+      hub_bare rev-list --parents -n 1 "$b" | jq -R -c 'split(" ") | {sha: .[0], parents: (.[1:] | map({sha: .}))}' ;;
     "api -i repos/$REPO/pulls/"*"/reviews?per_page=100&page="*)
       b="${a#api -i repos/"$REPO"/pulls/}"
       n="${b%%/*}"
@@ -11197,7 +11231,7 @@ test_p1a_open_phase_end_to_end_cleanup_done() {
   hub_open_phase
   local out
   out="$(cat "$T_TMP/phase.out")"
-  assert_contains "$out" "PHASE open: ALL PASS"
+  assert_contains "$out" "PHASE open: PASS for every attempt sent"
   assert_eq "$(printf '%s\n' "$out" | grep -c '^RESULT .* PASS ')" 24 "every test of the open phase passed"
   assert_not_contains "$out" " FAIL "
   # The stand-in run holds no token, so its clean-up prints a line only when something is left (cleanup_summary):
@@ -11207,7 +11241,9 @@ test_p1a_open_phase_end_to_end_cleanup_done() {
   assert_contains "$out" "NOT ATTEMPTED B12 open: DELETE"
   assert_contains "$out" "NOT ATTEMPTED M4 open: DELETE"
   # Round 139 (C3 = SEC-4; owner: split it out): the phase's own line names what it didn't attempt, never as passed.
-  assert_contains "$out" "PHASE open: ALL PASS; NOT ATTEMPTED (not passed): B12 DELETE repos/Thebigtuna88/forge-frg26-throwaway/branches/dev/protection, M4 DELETE repos/Thebigtuna88/forge-frg26-throwaway/branches/main/protection; their coverage pending (sent where the baseline reads the protection: phases protected and ruleset)"
+  # Round 140 (C2; owner): with anything not attempted, the phase line never says ALL PASS.
+  assert_not_contains "$out" "PHASE open: ALL PASS" "a phase with a check not attempted called ALL PASS"
+  assert_contains "$out" "PHASE open: PASS for every attempt sent; NOT ATTEMPTED (not passed): B12 DELETE repos/Thebigtuna88/forge-frg26-throwaway/branches/dev/protection, M4 DELETE repos/Thebigtuna88/forge-frg26-throwaway/branches/main/protection; their coverage pending (sent where the baseline reads the protection: phases protected and ruleset)"
   assert_eq "$(tail -n 1 "$T_TMP/phase.out")" "status 0"
   hub_gate 0
   [[ -f "$T_TMP/phase-open.ok" ]] || _t_fail "the gate's record not written after a clean phase"
@@ -11220,7 +11256,7 @@ test_p1a_open_phase_a_delayed_read_back_leaves_it_incomplete() {
   local out
   out="$(cat "$T_TMP/phase.out")"
   assert_contains "$out" "RESULT B1 open PASS"
-  assert_contains "$out" "PHASE open: ALL PASS"
+  assert_contains "$out" "PHASE open: PASS for every attempt sent; NOT ATTEMPTED (not passed): "
   assert_contains "$out" "check them on GitHub): app git push origin HEAD:refs/heads/dev (answered; no expected answer to check it against); not done" \
     "exactly that one write named"
   assert_eq "$(tail -n 1 "$T_TMP/phase.out")" "status 1"
@@ -11233,7 +11269,7 @@ test_p1a_open_phase_a_failed_read_back_leaves_it_incomplete() {
   hub_open_phase fail-pr 1
   local out
   out="$(cat "$T_TMP/phase.out")"
-  assert_contains "$out" "PHASE open: ALL PASS"
+  assert_contains "$out" "PHASE open: PASS for every attempt sent; NOT ATTEMPTED (not passed): "
   assert_contains "$out" "check them on GitHub): app gh pr create --title FRG-26 B5 (open, " "B5's create named"
   assert_contains "$out" "--repo Thebigtuna88/forge-frg26-throwaway (answered; no expected answer to check it against); not done" "and no other write"
   assert_eq "$(tail -n 1 "$T_TMP/phase.out")" "status 1"

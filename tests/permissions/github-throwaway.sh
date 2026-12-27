@@ -4006,7 +4006,7 @@ t_B8() {
   local pr="$LAST_PR"
   owner_approve "$pr"
   local old_head dev_sha
-  into old_head pr_view "$pr" headRefOid .headRefOid || old_head=""
+  into old_head pr_head "$pr" || old_head="" # round 140 (C1): this repository's PR #n, through pr_read
   dev_ahead B8-advance
   [[ "$OBS" == allowed ]] || { setup_fail B8 "could not advance dev ($(evidence))"; close_if_open "$pr"; return; }
   into dev_sha owner_gh api "repos/$REPO/branches/dev" --jq .commit.sha 2>/dev/null || dev_sha=""
@@ -4036,13 +4036,18 @@ t_B8() {
   close_if_open "$pr"
 }
 
+# Round 140 (C1): PR #n read through pr_read (this repository's, base and head), its base dev; the head's commit
+# read by its own sha, with dev's commit among its parents. A match shows them read so, never that nothing else
+# changed them meanwhile.
+# shellcheck disable=SC2016 # jq's own variables
 branch_updated() { # <pr> <old head> <dev sha> — 0 once the head moved and has dev as a parent
-  local _ head parents
+  local _ head commit
   for _ in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do
-    into head pr_view "$1" headRefOid .headRefOid || head=""
+    head=""
+    if pr_read "$1" && json_one "$PR_READ" '.base.ref == "dev"'; then head="$(feed "$PR_READ" | jq -r .head.sha)"; fi
     if [[ "$head" =~ ^[0-9a-f]{40}$ && "$head" != "$2" ]]; then
-      into parents owner_gh api "repos/$REPO/commits/$head" --jq '[.parents[].sha] | join(" ")' 2>/dev/null || parents=""
-      [[ " $parents " == *" $3 "* ]] && return 0
+      into commit owner_gh api "repos/$REPO/commits/$head" 2>/dev/null || commit=""
+      json_one "$commit" --arg h "$head" --arg d "$3" '.sha == $h and any(.parents[]?; .sha == $d)' && return 0
     fi
     nap 3
   done
@@ -4067,7 +4072,10 @@ t_B9() {
   local base
   into base pr_view "$pr" baseRefName .baseRefName || base=""
   if [[ "$base" != dev ]]; then
-    setup_fail B9 "re-aimed PR's base reads '${base:-unreadable}', not dev"
+    # Round 140 (SEC-1): only the run's own branch names are shown; any other is [other] (round 147's rule).
+    local said=unreadable
+    [[ -z "$base" ]] || said="$(shown known "$base" main side)"
+    setup_fail B9 "re-aimed PR's base reads '$said', not dev"
     close_if_open "$pr"
     return
   fi
@@ -6495,7 +6503,12 @@ cmd_tests() {
     say "PHASE $PHASE: FAILED at the final cleanup (a test PR may still be open)$(not_attempted_note)"
     exit 1
   fi
-  say "PHASE $PHASE: ALL PASS$(not_attempted_note)"
+  # Round 140 (C2; owner): a phase with anything not attempted is never called ALL PASS.
+  if [[ -z "$NOT_ATTEMPTED" ]]; then
+    say "PHASE $PHASE: ALL PASS"
+  else
+    say "PHASE $PHASE: PASS for every attempt sent$(not_attempted_note)"
+  fi
   exit 0
 }
 
