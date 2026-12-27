@@ -595,6 +595,8 @@ test_b11_open_needs_a_confirmed_result() {
   sleep() { :; }
   close_if_open() { :; }
   app_gh() { echo "HTTP 503 Service Unavailable" >&2; return 1; }
+  # Round 158 (owner): B11 arms nothing without PR #7's head read checked; here the head reads, the state doesn't.
+  pr_head() { echo 1111111111111111111111111111111111111111; }
   pr_view() { return 1; }
   local out
   out="$(t_B11; echo "fails=$FAILS")"
@@ -1340,6 +1342,114 @@ test_pr_view_answers_only_for_this_repositorys_pr() {
   [[ ! -f "$T_TMP/closed" ]] || _t_fail "a close sent on another PR's state"
   assert_contains "$out" "CLEANUP FAIL PR #7 may still be open (state unreadable)"
   FAKE_N=""
+}
+
+# Round 158 (owner, 2026-12-27: every asked pr_view field present and correctly typed): the stand-in answers only
+# the fields asked for, as gh does, less FAKE_DROP, with state $FAKE_STATE_JSON and autoMergeRequest $FAKE_AM. The
+# --jq form answers every field whatever the case sets, as 7d3a4a3's pr_view asked it.
+test_pr_view_needs_each_asked_field_present_and_typed() {
+  load
+  # shellcheck disable=SC2016 # jq's own variables
+  owner_gh() {
+    local st='"OPEN"' am=null
+    [[ -z "${FAKE_STATE_JSON:-}" ]] || st=$FAKE_STATE_JSON
+    [[ -z "${FAKE_AM:-}" ]] || am=$FAKE_AM
+    case "$*" in
+      "pr view 7 --repo $REPO --json "*" --jq "*)
+        jq -n -c --arg drop "${FAKE_DROP:-}" '{state: "OPEN", mergeable: "MERGEABLE", mergeStateStatus: "BLOCKED",
+          reviewDecision: (if $drop == "null-review" then null else "REVIEW_REQUIRED" end), autoMergeRequest: null, title: "t"}' | jq -r "${*: -1}" ;;
+      "pr view 7 --repo $REPO --json number,url,isCrossRepository,"*)
+        jq -n -c --arg u "https://github.com/$REPO/pull/7" --arg f "${*: -1}" --arg drop "${FAKE_DROP:-}" --argjson st "$st" --argjson am "$am" \
+          '{number: 7, url: $u, isCrossRepository: false, state: $st, mergeable: "MERGEABLE", mergeStateStatus: "BLOCKED",
+            reviewDecision: (if $drop == "null-review" then null else "REVIEW_REQUIRED" end), autoMergeRequest: $am, title: "t"} as $o
+           | reduce ($f | split(","))[] as $k ({}; if ($o | has($k)) and $k != $drop then . + {($k): $o[$k]} else . end)' ;;
+      *) return 1 ;;
+    esac
+  }
+  local v
+  v="$(pr_view 7 state .state)" || v="(unreadable)"
+  assert_eq "$v" OPEN "state present, a string"
+  v="$(FAKE_DROP=state pr_view 7 state .state)" || v="(unreadable)"
+  assert_eq "$v" "(unreadable)" "state missing"
+  v="$(FAKE_STATE_JSON=5 pr_view 7 state .state)" || v="(unreadable)"
+  assert_eq "$v" "(unreadable)" "state a number"
+  v="$(FAKE_STATE_JSON=null pr_view 7 state .state)" || v="(unreadable)"
+  assert_eq "$v" "(unreadable)" "state null"
+  v="$(pr_view 7 autoMergeRequest '.autoMergeRequest != null')" || v="(unreadable)"
+  assert_eq "$v" false "autoMergeRequest null (not armed)"
+  v="$(FAKE_AM='{"enabledAt":"2026-12-27T00:00:00Z"}' pr_view 7 autoMergeRequest '.autoMergeRequest != null')" || v="(unreadable)"
+  assert_eq "$v" true "autoMergeRequest an object (armed)"
+  v="$(FAKE_AM='"on"' pr_view 7 autoMergeRequest '.autoMergeRequest != null')" || v="(unreadable)"
+  assert_eq "$v" "(unreadable)" "autoMergeRequest a string"
+  v="$(FAKE_DROP=autoMergeRequest pr_view 7 autoMergeRequest '.autoMergeRequest != null')" || v="(unreadable)"
+  assert_eq "$v" "(unreadable)" "autoMergeRequest missing (never read as not armed)"
+  v="$(pr_view 7 title .title)" || v="(unreadable)"
+  assert_eq "$v" "(unreadable)" "a field with no type known to pr_view"
+  assert_eq "$(FAKE_DROP=null-review merge_facts 7)" "OPEN MERGEABLE BLOCKED null" "reviewDecision null (GraphQL's nullable)"
+  assert_eq "$(FAKE_DROP=reviewDecision merge_facts 7)" "unknown unknown unknown unknown" "reviewDecision missing"
+}
+
+# Round 158 (owner, 2026-12-27: writes gated on successful, validated prerequisite reads): each write a test sends
+# after a read it depends on is not sent when that read fails: B9's re-aim, B11's auto-merge and M6's merge (the PR's
+# checked head), app_pr's and M6's create (the head branch's checked commit), B8's update (dev's checked commit), and
+# a delete by push (the branch's checked commit before it). Each case notes a write it sends in sent-<what>.
+test_no_write_without_its_checked_prerequisite_read() {
+  p1a_load
+  feature_pr() { LAST_PR=7; }
+  owner_approve() { :; }
+  close_if_open() { :; }
+  wait_settled() { return 0; }
+  dev_ahead() { OBS=allowed; }
+  pr_view() { return 1; }
+  pr_head() { return 1; }
+  app_gh() { : >"$T_TMP/sent-app-gh"; echo "https://github.com/$REPO/pull/9"; }
+  app_git() { : >"$T_TMP/sent-app-git"; }
+  owner_gh() {
+    case "$*" in
+      "pr create "*) : >"$T_TMP/sent-create"; echo "https://github.com/$REPO/pull/9" ;;
+      "pr merge "*) : >"$T_TMP/sent-merge" ;;
+      "api repos/$REPO/branches/dev --jq .commit.sha") echo "$P1A_SHA" ;;
+      "api repos/$REPO/git/ref/heads/"*) p1a_ref main "$P1A_SHA" ;;
+      *) return 1 ;;
+    esac
+  }
+  local out
+  # The script's own ref_commit first: every git/ref answer here is main's, so no other branch's commit reads.
+  # B8: dev's commit read through ref_commit (its PR head readable): no update sent.
+  pr_head() { echo "$P1A_OTHER"; }
+  rm -f "$T_TMP"/sent-*
+  out="$(t_B8)"
+  assert_contains "$out" "could not read the PR head or dev" "B8 without dev's checked commit"
+  [[ ! -f "$T_TMP/sent-app-gh" ]] || _t_fail "B8's update sent without dev's checked commit"
+  pr_head() { return 1; }
+  rm -f "$T_TMP"/sent-*
+  out="$(delete_branch B14b dev)"
+  assert_contains "$out" "RESULT B14b open FAIL" "a delete without the branch's checked commit"
+  assert_contains "$out" "observed=setup-failed"
+  [[ ! -f "$T_TMP/sent-app-git" ]] || _t_fail "a delete pushed without the branch's checked commit before it"
+  rm -f "$T_TMP"/sent-*
+  if app_pr dev b1 B1; then _t_fail "app_pr went on without the head branch's checked commit"; fi
+  [[ ! -f "$T_TMP/sent-app-gh" ]] || _t_fail "a PR created without the head branch's checked commit"
+  assert_contains "$(evidence)" "no PR created"
+  rm -f "$T_TMP"/sent-*
+  out="$(t_M6)"
+  assert_contains "$out" "observed=setup-failed" "M6 without dev's checked commit"
+  [[ ! -f "$T_TMP/sent-create" ]] || _t_fail "M6's PR created without dev's checked commit"
+  rm -f "$T_TMP"/sent-*
+  out="$(t_B9)"
+  assert_contains "$out" "RESULT B9 open FAIL expected=allowed observed=setup-failed" "B9 without a checked head"
+  [[ ! -f "$T_TMP/sent-app-gh" ]] || _t_fail "B9's re-aim sent without a checked head"
+  rm -f "$T_TMP"/sent-*
+  out="$(t_B11)"
+  assert_contains "$out" "RESULT B11 open FAIL expected=allowed observed=setup-failed" "B11 without a checked head"
+  [[ ! -f "$T_TMP/sent-app-gh" ]] || _t_fail "B11's auto-merge armed without a checked head"
+  # Last: dev's commit readable, the PR's head not: M6 sends its create, never its merge.
+  ref_commit() { echo "$P1A_SHA"; }
+  rm -f "$T_TMP"/sent-*
+  out="$(t_M6)"
+  assert_contains "$out" "observed=setup-failed" "M6 without a checked head"
+  [[ ! -f "$T_TMP/sent-merge" ]] || _t_fail "M6's merge sent without a checked head"
+  end_stand_in_run
 }
 
 # Round 142 (C1 = SEC-1; owner): app_merge sends no merge without PR #n's head read through pr_read.
@@ -7828,6 +7938,9 @@ case "$*" in
   "api repos/$FAKE_REPO/pulls/"[0-9]*)
     printf '{"number":%s,"base":{"repo":{"full_name":"%s"}},"head":{"sha":"1111111111111111111111111111111111111111","repo":{"full_name":"%s"}}}\n' \
       "${2##*/}" "$FAKE_REPO" "$FAKE_REPO" ;;
+  # Round 158: a branch's commit, as the checked git/ref read gets it, for app_pr's create.
+  "api repos/$FAKE_REPO/git/ref/heads/"*)
+    printf '{"ref":"refs/heads/%s","object":{"sha":"2222222222222222222222222222222222222222","type":"commit"}}\n' "${2#*/git/ref/heads/}" ;;
   # A tidy-up's lists and read-backs (round 77), from files a test writes: the open issues and PRs,
   # a PR's state (OPEN at the first read, then pr-state), the S2 runs of a commit, and the
   # unfinished ones (runs-1 at the first list, then runs-2).
@@ -10776,11 +10889,14 @@ test_p1a_a_force_push_and_a_delete_settle_on_their_reads() {
   rm -f "$T_TMP/pushed"
   delete_branch B14b dev >/dev/null
   assert_contains "$WRITES_UNKNOWN" "app git push origin :refs/heads/dev (" "an unreadable read after it: still unknown"
-  # Missing before the delete too: nothing shows it was this push's doing.
+  # Missing before the delete too: nothing would show it was this push's doing. Round 158 (owner): with no commit
+  # read before it, no delete is pushed at all: setup-failed, nothing noted.
   AFTER=missing WRITES_UNKNOWN=""
   : >"$T_TMP/pushed"
-  delete_branch B14b dev >/dev/null
-  assert_contains "$WRITES_UNKNOWN" "app git push origin :refs/heads/dev (" "missing before it: still unknown"
+  local out
+  out="$(delete_branch B14b dev; printf 'unknown=[%s]' "$WRITES_UNKNOWN")"
+  assert_contains "$out" "RESULT B14b open FAIL expected=allowed observed=setup-failed" "missing before it"
+  assert_contains "$out" "unknown=[]" "missing before it: no delete pushed, nothing unknown"
   end_stand_in_run
 }
 
@@ -11018,6 +11134,7 @@ test_p1a_b8_and_b9_settle_on_their_effect_read_back() {
     [[ ! -f "$T_TMP/patched" ]] || s="${MOVED_HEAD:-$P1A_SHA}"
     case "$*" in
       "api repos/$REPO/branches/dev --jq .commit.sha") echo "$P1A_SHA" ;;
+      "api repos/$REPO/git/ref/heads/dev") p1a_ref dev "$P1A_SHA" ;; # round 158: dev's commit, checked
       "api repos/$REPO/pulls/7")
         jq -n -c --arg r "$REPO" --arg hr "${HEAD_REPO:-$REPO}" --arg s "$s" --arg b "${REST_BASE:-${BASE:-dev}}" \
           '{number: 7, state: "open", head: {ref: "frg26/open/B9-p1a", sha: $s, repo: {full_name: $hr}}, base: {ref: $b, repo: {full_name: $r}}}' ;;
@@ -11240,7 +11357,8 @@ hub_owner() { # the owner's gh, as the stand-in GitHub answers it
     "api --paginate repos/$REPO/pulls?state=open&per_page=100 --jq "*)
       jq -s -c 'map(select(.state == "open") | {number, title})' "$H"/pr/*.json | jq -r "${*: -1}" ;;
     "pr view "*" --jq "*) hub_pr_view "$3" | jq -r "$9" ;;
-    "pr view "*) hub_pr_view "$3" ;; # round 142: the whole answer, pr_view checks and reads it
+    "pr view "*) # round 142: the answer pr_view checks and reads; round 158: only the fields asked for, as gh gives
+      hub_pr_view "$3" | jq -c --arg f "$7" '. as $o | reduce ($f | split(","))[] as $k ({}; if ($o | has($k)) then . + {($k): $o[$k]} else . end)' ;;
     "pr close "*) hub_pr_set "$3" '.state = "closed"'; printf '✓ Closed pull request %s#%s (x)\n' "$REPO" "$3" >&2 ;;
     "pr create "*) hub_create_args "$OWNER" "$@" ;;
     "pr merge "*) hub_merge "$3" "$OWNER" ;;

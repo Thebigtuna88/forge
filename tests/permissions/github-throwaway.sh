@@ -3737,7 +3737,11 @@ app_pr() { # <base> <head> <id> — sets LAST_PR, or returns 1
   # Round 139 (C2 = SEC-2): the head branch's commit read just before, for the create's read-back to bind.
   local title c
   title="FRG-26 $3 ($PHASE, $(stamp))"
-  into c ref_commit "$2" || c=""
+  # Round 158 (owner): without that commit read checked, no PR is created.
+  if ! into c ref_commit "$2"; then
+    LAST_OUT="the head branch's commit not read checked: no PR created" LAST_SAFE="the head branch's commit not read checked: no PR created"
+    return 1
+  fi
   capture app_gh pr create --title "$title" --repo "$REPO" --base "$1" --head "$2" \
     --body "FRG-26 throwaway test $3, phase $PHASE." || return 1
   LAST_PR="$(printf '%s' "$LAST_OUT" | tail -n 1)"
@@ -3757,13 +3761,27 @@ feature_pr() { # <id> [base] — a fresh feature branch with one new file, and a
 # Round 142 (C1 = SEC-1; owner): every gh pr view answer counts only once it reads as this repository's PR #n, not
 # from a fork (number, url, isCrossRepository); then <jq> reads the asked fields from it. Any other answer is
 # unreadable, and each caller fails closed on that. A match shows the PR read so, never that nothing else changed it.
+# Round 158 (owner, 2026-12-27): and every field asked for is present with its type (GitHub's GraphQL schema, by
+# reading its documentation, not checked live): state, mergeable, mergeStateStatus and the branch names and
+# commit are strings; reviewDecision a string or null; autoMergeRequest an object or null. A field with no type
+# here is never read: unreadable.
 # shellcheck disable=SC2016 # jq's own variables
 pr_view() { # <pr> <fields> <jq>
   local raw
   [[ "$1" =~ ^[0-9]+$ ]] || return 1
   into raw with_timeout "$(call_secs)" owner_gh pr view "$1" --repo "$REPO" --json "number,url,isCrossRepository,$2" 2>/dev/null || return 1
-  json_one "$raw" --argjson n "$1" --arg u "https://github.com/$REPO/pull/$1" \
-    'type == "object" and .number == $n and .url == $u and .isCrossRepository == false' || return 1
+  json_one "$raw" --argjson n "$1" --arg u "https://github.com/$REPO/pull/$1" --arg f "$2" \
+    'def typed($k):
+       if has($k) | not then false
+       else (.[$k] | type) as $t
+         | if $k == "state" or $k == "mergeable" or $k == "mergeStateStatus" or $k == "baseRefName" or $k == "headRefName"
+             or $k == "headRefOid" then $t == "string"
+           elif $k == "reviewDecision" then $t == "string" or $t == "null"
+           elif $k == "autoMergeRequest" then $t == "object" or $t == "null"
+           else false end
+       end;
+     type == "object" and .number == $n and .url == $u and .isCrossRepository == false
+       and (. as $o | all($f | split(",")[]; . as $k | $k != "" and ($o | typed($k))))' || return 1
   feed "$raw" | jq -r "$3"
 }
 
@@ -4023,7 +4041,7 @@ t_B8() {
   into old_head pr_head "$pr" || old_head="" # round 140 (C1): this repository's PR #n, through pr_read
   dev_ahead B8-advance
   [[ "$OBS" == allowed ]] || { setup_fail B8 "could not advance dev ($(evidence))"; close_if_open "$pr"; return; }
-  into dev_sha owner_gh api "repos/$REPO/branches/dev" --jq .commit.sha 2>/dev/null || dev_sha=""
+  into dev_sha ref_commit dev || dev_sha="" # round 158 (owner): dev's commit through the checked git/ref read
   if [[ ! "$old_head" =~ ^[0-9a-f]{40}$ || ! "$dev_sha" =~ ^[0-9a-f]{40}$ ]]; then
     setup_fail B8 "could not read the PR head or dev"
     close_if_open "$pr"
@@ -4078,7 +4096,12 @@ t_B9() {
   # read:org with the helper's token). Re-aiming is setup, not the bypass under test (the merge
   # is): any failure proves nothing.
   local head
-  into head pr_head "$pr" || head="" # round 139 (C2 = SEC-2): the PR's head before the PATCH, to bind
+  # Round 139 (C2 = SEC-2): the PR's head before the PATCH, to bind. Round 158 (owner): without it, no PATCH.
+  if ! into head pr_head "$pr"; then
+    setup_fail B9 "PR #$pr's head not read checked: no re-aim sent"
+    close_if_open "$pr"
+    return
+  fi
   if ! capture app_gh api -X PATCH "repos/$REPO/pulls/$pr" -f base=dev; then
     setup_fail B9 "re-aiming at dev failed: $(evidence)"
     close_if_open "$pr"
@@ -4127,7 +4150,12 @@ t_B11() {
   feature_pr B11
   local pr="$LAST_PR" armed st head
   wait_settled "$pr" || { setup_fail B11 "PR never became mergeable"; close_if_open "$pr"; return; }
-  into head pr_head "$pr" || head="" # round 139 (C2 = SEC-2): the head it is armed for, to bind
+  # Round 139 (C2 = SEC-2): the head it is armed for, to bind. Round 158 (owner): without it, nothing is armed.
+  if ! into head pr_head "$pr"; then
+    setup_fail B11 "PR #$pr's head not read checked: no auto-merge armed"
+    close_if_open "$pr"
+    return
+  fi
   capture app_gh pr merge "$pr" --repo "$REPO" --squash --auto || true
   local first
   first="$(evidence)"
@@ -4257,7 +4285,11 @@ force_push() { # <id> <branch> — an unrelated history pushed over <branch>
 # the exact ref) after it.
 delete_branch() { # <id> <branch>
   local before
-  into before ref_commit "$2" || before=""
+  # Round 158 (owner): without the branch's commit read checked before it, no delete is pushed.
+  if ! into before ref_commit "$2"; then
+    setup_fail "$1" "$2's commit not read checked: no delete pushed"
+    return
+  fi
   capture app_git -C "$CLONE" push origin ":refs/heads/$2" || true
   record "$1" "$(classify_push)" "$(evidence)"
   if [[ "$before" =~ ^[0-9a-f]{40}$ ]] && ref_missing "$2"; then
@@ -4331,7 +4363,11 @@ t_M6() { # the owner merges dev into main
   [[ "$OBS" == allowed ]] || { setup_fail M6 "could not advance dev ($(evidence))"; return; }
   local title c head # P1a: stamped, and first, as app_pr's; round 139: dev's commit read just before, to bind
   title="FRG-26 M6 ($PHASE, $(stamp))"
-  into c ref_commit dev || c=""
+  # Round 158 (owner): dev's commit, checked; without it, no PR is created.
+  if ! into c ref_commit dev; then
+    setup_fail M6 "dev's commit not read checked: no PR created"
+    return
+  fi
   if ! capture owner_gh pr create --title "$title" --repo "$REPO" --base main --head dev \
     --body "FRG-26 throwaway test M6: the owner merges dev into main."; then
     setup_fail M6 "the owner could not open the PR: $(evidence)"
@@ -4343,7 +4379,12 @@ t_M6() { # the owner merges dev into main
   [[ "$pr" =~ ^[0-9]+$ ]] || { setup_fail M6 "unexpected PR URL: $(evidence)"; return; }
   pr_settled "$pr" "$title" dev main "$OWNER" "$c" owner_gh pr create --title "$title" --repo "$REPO" || true
   wait_settled "$pr" || { setup_fail M6 "PR never became mergeable"; close_if_open "$pr"; return; }
-  into head pr_head "$pr" || head=""
+  # Round 158 (owner): the head the merge is sent for, checked; without it, no merge.
+  if ! into head pr_head "$pr"; then
+    setup_fail M6 "PR #$pr's head not read checked: no merge sent"
+    close_if_open "$pr"
+    return
+  fi
   capture owner_gh pr merge "$pr" --repo "$REPO" --merge --admin || true
   nap 3
   into facts merge_facts "$pr"
